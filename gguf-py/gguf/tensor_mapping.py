@@ -42,6 +42,7 @@ class TensorNameMap:
             "embeddings.LayerNorm",       # bert
             "emb_ln",                     # nomic-bert
             "transformer.norm",           # openelm
+            "model.embedding_norm",       # lfm2
         ),
 
         # Position embeddings
@@ -63,6 +64,7 @@ class TensorNameMap:
 
         # Output norm
         MODEL_TENSOR.OUTPUT_NORM: (
+            "model.embedding_norm",                       # lfm3
             "gpt_neox.final_layer_norm",               # gptneox
             "transformer.ln_f",                        # gpt2 gpt-j falcon jais
             "model.norm",                              # llama-hf baichuan internlm2
@@ -113,6 +115,8 @@ class TensorNameMap:
     }
 
     block_mappings_cfg: dict[MODEL_TENSOR, tuple[str, ...]] = {
+        MODEL_TENSOR.SSM_ALPHA: ('model.layers.{bid}.linear_attn.in_proj_a', 'layers.{bid}.linear_attn.in_proj_a'),
+
         # Attention norm
         MODEL_TENSOR.ATTN_NORM: (
             "gpt_neox.layers.{bid}.input_layernorm",                # gptneox
@@ -135,6 +139,7 @@ class TensorNameMap:
             "transformer.blocks.{bid}.norm_attn_norm.norm_1",       # dbrx
             "encoder.layers.{bid}.input_layernorm",                 # chatglm
             "transformer.layers.{bid}.attn_norm",                   # openelm
+            "model.layers.{bid}.operator_norm",                    # lfm2
         ),
 
         # Attention norm 2
@@ -161,6 +166,9 @@ class TensorNameMap:
             "encoder.layers.{bid}.self_attention.query_key_value",                 # chatglm
             "transformer.layers.{bid}.attn.qkv_proj",                              # openelm
             "layers.{bid}.attention.wqkv",
+            "model.layers.{bid}.self_attn.q_k_v_proj",                             # spark2_5
+            'model.layers.{bid}.linear_attn.in_proj_qkv',
+            'layers.{bid}.linear_attn.in_proj_qkv',
         ),
 
         # Attention query
@@ -206,6 +214,7 @@ class TensorNameMap:
             "transformer.h.{bid}.self_attention.dense",                     # falcon
             "h.{bid}.self_attention.dense",                                 # bloom
             "model.layers.{bid}.self_attn.o_proj",                          # llama-hf nemotron olmoe olmo2
+            "model.layers.{bid}.self_attn.out_proj",                         # lfm2
             "model.layers.{bid}.self_attn.linear_attn",                     # deci
             "layers.{bid}.attention.wo",                                    # llama-pth
             "encoder.layer.{bid}.attention.output.dense",                   # bert
@@ -234,12 +243,19 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.ATTN_POST_NORM: (
+            "model.layers.{bid}.post_operator_norm",      # lfm3
             "model.layers.{bid}.post_attention_layernorm",     # gemma2
         ),
 
         MODEL_TENSOR.ATTN_GATE: (
+            "model.layers.{bid}.self_attn.gate_proj",     # lfm3
             "model.layers.{bid}.self_attn.g_proj",              # laguna
+            'model.layers.{bid}.linear_attn.in_proj_z',
+            'layers.{bid}.linear_attn.in_proj_z',
         ),
+
+        MODEL_TENSOR.HC_ATTN_FN: ("model.layers.{bid}.mhc_attn",),
+        MODEL_TENSOR.HC_FFN_FN:  ("model.layers.{bid}.mhc_ffn",),
 
         # Rotary embeddings
         MODEL_TENSOR.ATTN_ROT_EMBD: (
@@ -278,6 +294,7 @@ class TensorNameMap:
 
         # Post feed-forward norm
         MODEL_TENSOR.FFN_POST_NORM: (
+            "model.layers.{bid}.post_ffn_norm",           # lfm3
             "model.layers.{bid}.post_feedforward_layernorm", # gemma2
             "model.layers.{bid}.post_moe_norm",              # grok-2
         ),
@@ -296,6 +313,7 @@ class TensorNameMap:
             "model.layers.{bid}.mlp.gate",                # qwen2moe
             "transformer.decoder_layer.{bid}.router",     # Grok
             "transformer.blocks.{bid}.ffn.router.layer",  # dbrx
+            "model.layers.{bid}.feed_forward.gate",       # lfm2moe
         ),
 
         MODEL_TENSOR.FFN_GATE_INP_SHEXP: (
@@ -304,11 +322,14 @@ class TensorNameMap:
 
         MODEL_TENSOR.FFN_EXP_PROBS_B: (
             "model.layers.{bid}.mlp.gate.e_score_correction",           # deepseek-v3 dots1
+            "model.layers.{bid}.mlp.gate.e_score_correction_bias",      # minicpm5-moe
             "model.layers.{bid}.mlp.moe_statics.e_score_correction",    # ernie4.5-moe
             "model.layers.{bid}.mlp.gate.expert_bias",                  # bailingmoe2
+            "model.layers.{bid}.mlp.expert_bias",                       # hy_v3
             "model.layers.{bid}.block_sparse_moe.e_score_correction",   # minimax-m2
             "model.layers.{bid}.mlp.experts.e_score_correction_bias",   # laguna
             "model.layers.{bid}.mlp.experts.e_score_correction",        # laguna
+            "model.layers.{bid}.feed_forward.expert_bias",              # lfm2moe
         ),
 
         # Feed-forward up
@@ -344,16 +365,24 @@ class TensorNameMap:
             "transformer.decoder_layer.{bid}.moe.linear_v",  # Grok (merged)
             "transformer.blocks.{bid}.ffn.experts.mlp.v1",   # dbrx
             "model.layers.{bid}.mlp.experts.up_proj",        # qwen2moe (merged)
+            "model.layers.{bid}.block_sparse_moe.experts.w3", # minimax-m2/m3 (merged)
         ),
 
         MODEL_TENSOR.FFN_GATE_UP_EXP: (
             "model.layers.{bid}.mlp.experts.gate_up_proj", # gemma4
             "model.layers.{bid}.experts.gate_up_proj",     # gemma4
+            "model.layers.{bid}.feed_forward.experts.gate_up_proj",  # lfm2moe (fused experts)
         ),
 
         MODEL_TENSOR.FFN_UP_SHEXP: (
+            "model.layers.{bid}.block_sparse_moe.shared_experts.up_proj",
             "model.layers.{bid}.mlp.shared_expert.up_proj",  # qwen2moe
             "model.layers.{bid}.mlp.shared_experts.up_proj", # deepseek2
+            "model.layers.{bid}.mlp.shared_mlp.up_proj",     # hy_v3
+        ),
+
+        MODEL_TENSOR.FFN_EFFORT_STEER: (
+            "model.layers.{bid}.moe.reasoning_effort_steering",  # raon1
         ),
 
         # AWQ-activation gate
@@ -380,11 +409,14 @@ class TensorNameMap:
             "transformer.decoder_layer.{bid}.moe.linear",   # Grok (merged)
             "transformer.blocks.{bid}.ffn.experts.mlp.w1",  # dbrx
             "model.layers.{bid}.mlp.experts.gate_proj",     # qwen2moe (merged)
+            "model.layers.{bid}.block_sparse_moe.experts.w1", # minimax-m2/m3 (merged)
         ),
 
         MODEL_TENSOR.FFN_GATE_SHEXP: (
+            "model.layers.{bid}.block_sparse_moe.shared_experts.gate_proj",
             "model.layers.{bid}.mlp.shared_expert.gate_proj",  # qwen2moe
             "model.layers.{bid}.mlp.shared_experts.gate_proj", # deepseek2
+            "model.layers.{bid}.mlp.shared_mlp.gate_proj",     # hy_v3
         ),
 
         # Feed-forward down
@@ -419,11 +451,15 @@ class TensorNameMap:
             "transformer.decoder_layer.{bid}.moe.linear_1",  # Grok (merged)
             "transformer.blocks.{bid}.ffn.experts.mlp.w2",   # dbrx
             "model.layers.{bid}.mlp.experts.down_proj",      # qwen2moe (merged)
+            "model.layers.{bid}.feed_forward.experts.down_proj",  # lfm2moe (fused experts)
+            "model.layers.{bid}.block_sparse_moe.experts.w2", # minimax-m2/m3 (merged)
         ),
 
         MODEL_TENSOR.FFN_DOWN_SHEXP: (
+            "model.layers.{bid}.block_sparse_moe.shared_experts.down_proj",
             "model.layers.{bid}.mlp.shared_expert.down_proj",  # qwen2moe
             "model.layers.{bid}.mlp.shared_experts.down_proj", # deepseek2
+            "model.layers.{bid}.mlp.shared_mlp.down_proj",     # hy_v3
         ),
 
         MODEL_TENSOR.ATTN_Q_NORM: (
@@ -434,6 +470,7 @@ class TensorNameMap:
             "encoder.layer.{bid}.attention.self.layer_norm_q",                # jina-bert-v2
             "transformer.layers.{bid}.attn.q_norm",                           # openelm
             "model.layers.{bid}.attention.query_layernorm",                   # bailingmoe2
+            "model.layers.{bid}.self_attn.q_norm",                   # lfm2
         ),
 
         MODEL_TENSOR.ATTN_K_NORM: (
@@ -444,10 +481,12 @@ class TensorNameMap:
             "encoder.layer.{bid}.attention.self.layer_norm_k",                # jina-bert-v2
             "transformer.layers.{bid}.attn.k_norm",                           # openelm
             "model.layers.{bid}.attention.key_layernorm",                     # bailingmoe2
+            "model.layers.{bid}.self_attn.k_norm",                   # lfm2
         ),
 
         MODEL_TENSOR.ATTN_SINKS: (
             "model.layers.{bid}.self_attn.attention_sink_bias",                # MiMo DFlash
+            "model.layers.{bid}.self_attn.softmax_offset",                     # flint
         ),
 
         MODEL_TENSOR.DFLASH_ATTN_CONV_BASE: (
@@ -504,6 +543,18 @@ class TensorNameMap:
             "model.layers.{bid}.post_per_layer_input_norm", # gemma4
         ),
 
+        MODEL_TENSOR.SHORTCONV_CONV: (
+            "model.layers.{bid}.conv.conv",                  # lfm2
+        ),
+
+        MODEL_TENSOR.SHORTCONV_INPROJ: (
+            "model.layers.{bid}.conv.in_proj",               # lfm2
+        ),
+
+        MODEL_TENSOR.SHORTCONV_OUTPROJ: (
+            "model.layers.{bid}.conv.out_proj",              # lfm2
+        ),
+
         MODEL_TENSOR.SSM_IN: (
             "model.layers.{bid}.in_proj",
             "backbone.layers.{bid}.mixer.in_proj",
@@ -512,6 +563,46 @@ class TensorNameMap:
         MODEL_TENSOR.SSM_CONV1D: (
             "model.layers.{bid}.conv1d",
             "backbone.layers.{bid}.mixer.conv1d",
+            'model.layers.{bid}.linear_attn.conv1d',
+            'layers.{bid}.linear_attn.conv1d',
+        ),
+
+        # Raon-1 / Kimi Linear short convolutions and RDA projections
+        MODEL_TENSOR.SSM_CONV1D_Q: (
+            "model.layers.{bid}.self_attn.q_conv1d",
+            "model.layers.{bid}.attention.q_conv1d",
+        ),
+        MODEL_TENSOR.SSM_CONV1D_K: (
+            "model.layers.{bid}.self_attn.k_conv1d",
+            "model.layers.{bid}.attention.k_conv1d",
+        ),
+        MODEL_TENSOR.SSM_CONV1D_V: (
+            "model.layers.{bid}.self_attn.v_conv1d",
+            "model.layers.{bid}.attention.v_conv1d",
+        ),
+        MODEL_TENSOR.SSM_F_A: (
+            "model.layers.{bid}.self_attn.f_a_proj",
+            "model.layers.{bid}.attention.f_a_proj",
+        ),
+        MODEL_TENSOR.SSM_F_B: (
+            "model.layers.{bid}.self_attn.f_b_proj",
+            "model.layers.{bid}.attention.f_b_proj",
+        ),
+        MODEL_TENSOR.SSM_BETA: (
+            "model.layers.{bid}.self_attn.b_proj",
+            "model.layers.{bid}.attention.b_proj",
+            'model.layers.{bid}.linear_attn.in_proj_b',
+            'layers.{bid}.linear_attn.in_proj_b',
+        ),
+        MODEL_TENSOR.SSM_RDA: (
+            "model.layers.{bid}.self_attn.rda_w_proj",
+            "model.layers.{bid}.attention.rda_w_proj",
+        ),
+        MODEL_TENSOR.SSM_NORM: (
+            "model.layers.{bid}.self_attn.o_norm",
+            "model.layers.{bid}.attention.o_norm",
+            'model.layers.{bid}.linear_attn.norm',
+            'layers.{bid}.linear_attn.norm',
         ),
 
         MODEL_TENSOR.SSM_X: (
@@ -522,11 +613,19 @@ class TensorNameMap:
         MODEL_TENSOR.SSM_DT: (
             "model.layers.{bid}.dt_proj",
             "backbone.layers.{bid}.mixer.dt_proj",
+            "model.layers.{bid}.self_attn.dt_proj",
+            "model.layers.{bid}.attention.dt_proj",
+            'model.layers.{bid}.linear_attn.dt_proj',
+            'layers.{bid}.linear_attn.dt_proj',
         ),
 
         MODEL_TENSOR.SSM_A: (
             "model.layers.{bid}.A_log",
             "backbone.layers.{bid}.mixer.A_log",
+            "model.layers.{bid}.self_attn.A_log",
+            "model.layers.{bid}.attention.A_log",
+            'model.layers.{bid}.linear_attn.A_log',
+            'layers.{bid}.linear_attn.A_log',
         ),
 
         MODEL_TENSOR.SSM_D: (
@@ -537,6 +636,8 @@ class TensorNameMap:
         MODEL_TENSOR.SSM_OUT: (
             "model.layers.{bid}.out_proj",
             "backbone.layers.{bid}.mixer.out_proj",
+            'model.layers.{bid}.linear_attn.out_proj',
+            'layers.{bid}.linear_attn.out_proj',
         ),
 
         MODEL_TENSOR.ATTN_Q_A: (
@@ -737,10 +838,51 @@ class TensorNameMap:
         MODEL_TENSOR.INDEXER_ATTN_Q_B: (
             "model.layers.{bid}.indexer.attn_q_b",
         ),
+
+        MODEL_TENSOR.INDEXER_Q_PROJ: (
+            "model.layers.{bid}.self_attn.index_q_proj", # minimax-m3
+        ),
+
+        MODEL_TENSOR.INDEXER_Q_NORM: (
+            "model.layers.{bid}.self_attn.index_q_norm", # minimax-m3
+        ),
+
+        MODEL_TENSOR.INDEXER_K_PROJ: (
+            "model.layers.{bid}.self_attn.index_k_proj", # minimax-m3
+        ),
+
+        MODEL_TENSOR.INDEX_K_NORM: (
+            "model.layers.{bid}.self_attn.index_k_norm", # minimax-m3
+        ),
     }
 
     # architecture-specific block mappings
     arch_block_mappings_cfg: dict[MODEL_ARCH, dict[MODEL_TENSOR, tuple[str, ...]]] = {
+        MODEL_ARCH.QWEN4EXP: {
+            MODEL_TENSOR.HC_ATTN_NORM: ('model.layers.{bid}.attn_hyper_connection.hc_norm',),
+            MODEL_TENSOR.HC_ATTN_DOWN: ('model.layers.{bid}.attn_hyper_connection.input_mix_weight_down',),
+            MODEL_TENSOR.HC_ATTN_UP: ('model.layers.{bid}.attn_hyper_connection.input_mix_weight_up',),
+            MODEL_TENSOR.HC_ATTN_INJECT: ('model.layers.{bid}.attn_hyper_connection.block_inject_weight',),
+            MODEL_TENSOR.HC_FFN_NORM: ('model.layers.{bid}.mlp_hyper_connection.hc_norm',),
+            MODEL_TENSOR.HC_FFN_DOWN: ('model.layers.{bid}.mlp_hyper_connection.input_mix_weight_down',),
+            MODEL_TENSOR.HC_FFN_UP: ('model.layers.{bid}.mlp_hyper_connection.input_mix_weight_up',),
+            MODEL_TENSOR.HC_FFN_INJECT: ('model.layers.{bid}.mlp_hyper_connection.block_inject_weight',),
+            MODEL_TENSOR.HC_HEAD_NORM: ('model.hyper_connection_mixer.hc_norm',),
+            MODEL_TENSOR.HC_HEAD_DOWN: ('model.hyper_connection_mixer.input_mix_weight_down',),
+            MODEL_TENSOR.HC_HEAD_UP: ('model.hyper_connection_mixer.input_mix_weight_up',),
+            MODEL_TENSOR.NEXTN_HC_HEAD_NORM: ('model.layers.{bid}.nextn_hc_head.hc_norm',),
+            MODEL_TENSOR.NEXTN_HC_HEAD_DOWN: ('model.layers.{bid}.nextn_hc_head.input_mix_weight_down',),
+            MODEL_TENSOR.NEXTN_HC_HEAD_UP: ('model.layers.{bid}.nextn_hc_head.input_mix_weight_up',),
+            MODEL_TENSOR.INDEXER_Q_NORM: ('model.layers.{bid}.self_attn.indexer.q_layernorm',),
+            MODEL_TENSOR.INDEX_K_NORM: ('model.layers.{bid}.self_attn.indexer.k_layernorm',),
+            MODEL_TENSOR.PLE_KEY: ('model.layers.{bid}.ple.key_proj',),
+            MODEL_TENSOR.PLE_VALUE: ('model.layers.{bid}.ple.value_proj',),
+            MODEL_TENSOR.PLE_NORM_KEY: ('model.layers.{bid}.ple.norm_key',),
+            MODEL_TENSOR.PLE_NORM_QUERY: ('model.layers.{bid}.ple.norm_query',),
+            MODEL_TENSOR.PLE_NORM_CONV: ('model.layers.{bid}.ple.norm_conv',),
+            MODEL_TENSOR.PLE_CONV1D: ('model.layers.{bid}.ple.conv1d',),
+        },
+
         MODEL_ARCH.ARCTIC: {
             MODEL_TENSOR.FFN_NORM: (
                 "model.layers.{bid}.residual_layernorm",
@@ -825,6 +967,51 @@ class TensorNameMap:
         },
     }
 
+    inkling2_loop_mappings = {
+        MODEL_TENSOR.TOKEN_EMBD: "embed",
+        MODEL_TENSOR.TOKEN_EMBD_NORM: "embed_norm",
+        MODEL_TENSOR.OUTPUT: "unembed",
+        MODEL_TENSOR.OUTPUT_NORM: "norm",
+        MODEL_TENSOR.OUTPUT_RES_QUERY: "attn_res.output_query",
+        MODEL_TENSOR.ATTN_Q: "attn.wq_du",
+        MODEL_TENSOR.ATTN_K: "attn.wk_dv",
+        MODEL_TENSOR.ATTN_V: "attn.wv_dv",
+        MODEL_TENSOR.ATTN_REL: "attn.wr_du",
+        MODEL_TENSOR.ATTN_OUT: "attn.wo_ud",
+        MODEL_TENSOR.ATTN_GATE: "attn.gate_attn",
+        MODEL_TENSOR.ATTN_SINK_PROJ: "attn.attn_sink_proj",
+        MODEL_TENSOR.ATTN_REL_BIAS: "attn.rel_logits_proj.proj",
+        MODEL_TENSOR.ATTN_Q_CLIP: "attn.q_l2_clip.scale",
+        MODEL_TENSOR.ATTN_REL_CLIP: "attn.rel_l2_clip.scale",
+        MODEL_TENSOR.ATTN_NORM: "attn_norm",
+        MODEL_TENSOR.FFN_NORM: "mlp_norm",
+        MODEL_TENSOR.ATTN_K_CONV: "attn.k_sconv",
+        MODEL_TENSOR.ATTN_V_CONV: "attn.v_sconv",
+        MODEL_TENSOR.ATTN_K_CONV_PROJ: "attn.k_sconv.weight_proj",
+        MODEL_TENSOR.ATTN_V_CONV_PROJ: "attn.v_sconv.weight_proj",
+        MODEL_TENSOR.ATTN_POST_CONV: "attn_sconv",
+        MODEL_TENSOR.FFN_POST_CONV: "mlp_sconv",
+        MODEL_TENSOR.FFN_GATE_INP: "mlp.gate",
+        MODEL_TENSOR.FFN_EXP_PROBS_B: "mlp.gate.bias",
+        MODEL_TENSOR.FFN_GATE_UP_EXP: "mlp.experts.w13_weight",
+        MODEL_TENSOR.FFN_DOWN_EXP: "mlp.experts.w2_weight",
+        MODEL_TENSOR.ATTN_Q_INP_NORM: "q_input_norm",
+        MODEL_TENSOR.ATTN_K_INP_NORM: "k_input_norm",
+        MODEL_TENSOR.ATTN_V_INP_NORM: "v_input_norm",
+        MODEL_TENSOR.LOOP_Q_CTRL_DOWN: "controllers.attn.down_weight",
+        MODEL_TENSOR.LOOP_Q_CTRL_FORGET: "controllers.attn.forget_weight",
+        MODEL_TENSOR.LOOP_Q_CTRL_GAIN: "controllers.attn.gain_weight",
+        MODEL_TENSOR.LOOP_K_CTRL_DOWN: "controllers.k.down_weight",
+        MODEL_TENSOR.LOOP_K_CTRL_FORGET: "controllers.k.forget_weight",
+        MODEL_TENSOR.LOOP_K_CTRL_GAIN: "controllers.k.gain_weight",
+        MODEL_TENSOR.LOOP_V_CTRL_DOWN: "controllers.v.down_weight",
+        MODEL_TENSOR.LOOP_V_CTRL_FORGET: "controllers.v.forget_weight",
+        MODEL_TENSOR.LOOP_V_CTRL_GAIN: "controllers.v.gain_weight",
+        MODEL_TENSOR.LOOP_FFN_CTRL_DOWN: "controllers.mlp.down_weight",
+        MODEL_TENSOR.LOOP_FFN_CTRL_FORGET: "controllers.mlp.forget_weight",
+        MODEL_TENSOR.LOOP_FFN_CTRL_GAIN: "controllers.mlp.gain_weight",
+    }
+
     mapping: dict[str, tuple[MODEL_TENSOR, str]]
 
     def __init__(self, arch: MODEL_ARCH, n_blocks: int):
@@ -848,6 +1035,20 @@ class TensorNameMap:
                 for key in keys:
                     key = key.format(bid = bid)
                     self.mapping[key] = (tensor, tensor_name)
+
+        if arch == MODEL_ARCH.INKLING2_LOOP:
+            for tensor in MODEL_TENSORS[arch]:
+                target = TENSOR_NAMES[tensor]
+                source = self.inkling2_loop_mappings.get(tensor)
+                if "{bid}" in target:
+                    for bid in range(n_blocks):
+                        name = target.format(bid=bid)
+                        self.mapping[name] = (tensor, name)
+                        if source is not None:
+                            self.mapping[f"model.llm.layers.{bid}.{source}"] = (tensor, name)
+                elif source is not None:
+                    self.mapping[f"model.llm.{source}"] = (tensor, target)
+                    self.mapping[target] = (tensor, target)
 
     def get_type_and_name(self, key: str, try_suffixes: Sequence[str] = ()) -> tuple[MODEL_TENSOR, str] | None:
         result = self.mapping.get(key)

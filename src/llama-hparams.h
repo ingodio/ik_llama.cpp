@@ -24,10 +24,26 @@ struct llama_hparams {
     bool use_par_res;
 
     uint32_t n_vocab;
+    uint32_t n_vocab_model = 0;
     uint32_t n_ctx_train; // context size the model was trained on
     uint32_t n_embd;
     uint32_t n_embd_out = 0;
-    uint32_t n_layer;
+    uint32_t n_layer;                   // layers executed by the graph / addressed by the KV cache
+    uint32_t n_layer_main = 0;          // main layers excluding NextN/MTP; 0 => n_layer
+    uint32_t n_layer_all = 0;           // unrolled layer count; 0 => no loops
+    uint32_t n_layer_phys = 0;          // physical layer count for looped models; 0 => not looped
+    uint32_t n_loops = 1;               // number of times the physical layers are repeated
+    uint32_t loop_start = 0;
+    uint32_t loop_end = 0;
+    uint32_t loop_gate_rank = 0;
+    bool     loop_varying = false;
+    bool     loop_tail_sparse = false;  // tail layers keep their unrolled index in the file
+    bool     skip_loop_final_norm = false; // if true, do not apply output_norm between loops
+    // mHC (SenseNova-Loop); mhc_num_stream and dsv4_hc_sinkhorn_iters are shared
+    uint32_t mhc_start = 0;             // first physical layer using mHC
+    uint32_t mhc_end = 0;               // one past the last mHC physical layer
+    float    mhc_pre_scale = 1.0f;      // scale applied to the branch output before the post gate
+    bool     mhc_fixed_identity = false;
     int32_t n_layer_kv_from_start = -1; // if non-negative, the first n_layer_kv_from_start layers have KV cache
     uint32_t n_rot;
     uint32_t n_rot_swa;
@@ -36,12 +52,26 @@ struct llama_hparams {
     bool     swa_full_non_causal = false; // DSV4 vision: in a non-causal (image) span, window only clips older tokens
     uint32_t n_embd_head_k_full; // dimension of keys (d_k). d_q is assumed to be the same, but there are n_head q heads, and only n_head_kv k-v heads
     uint32_t n_embd_head_v_full; // dimension of values (d_v) aka n_embd_head
+    uint32_t n_embd_head_k_mla_impl = 0; // per-head MLA key width (Raon-1: 192)
+    uint32_t n_embd_head_v_mla_impl = 0; // per-head MLA value width (Raon-1: 128)
+    float    f_norm_rms_eps_latent = 0.0f;
     uint32_t n_embd_head_k_swa;
     uint32_t n_embd_head_v_swa;
     uint32_t n_expert = 0;
     uint32_t n_expert_used = 0;
+    // per-layer expert settings for heterogeneous-MoE models (Nemotron "Puzzle");
+    // 0 entries fall back to the scalars above
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_expert_used_arr = {};
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_arr      = {};
     uint32_t n_vocab_type = 0; // for BERT-style token types
     uint32_t n_rel_attn_bkts = 0;
+    uint32_t n_relative = 0;
+    uint32_t n_relative_extent = 0;
+    uint32_t attn_res_block_size = 0;
+    uint32_t n_log_scale_floor = 0;
+    float    f_qk_clip = 0.0f;
+    float    f_relative_clip = 0.0f;
+    float    f_log_scale_alpha = 0.0f;
 
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_head_arr;
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_head_kv_arr;
@@ -53,6 +83,10 @@ struct llama_hparams {
     uint32_t n_ff_exp           = 0;
     uint32_t n_ff_shexp         = 0;
     uint32_t n_expert_shared    = 0;
+    // K2 Horizon MoVA
+    uint32_t n_value_expert      = 0;
+    uint32_t n_value_expert_used = 0;
+
     uint32_t n_norm_groups      = 0;
     uint32_t n_expert_groups    = 0;
     uint32_t n_group_used       = 0;
@@ -63,6 +97,7 @@ struct llama_hparams {
     bool     expert_weights_norm  = false;
     uint32_t expert_gating_func   = LLM_EXPERT_GATING_FUNC_SOFTMAX;
     uint32_t moe_every_n_layers   = 0;
+    uint32_t moe_latent_size      = 0; // latent MoE projection width (0 = none)
     uint32_t nextn_predict_layers = 0;
 
     float f_norm_eps;
@@ -92,11 +127,16 @@ struct llama_hparams {
     std::array<uint32_t, LLAMA_MAX_LAYERS> rope_dim_per_layer;
 
     // for State Space Models
+    // LFM2 short-convolution state length (including the current token).
+    uint32_t n_shortconv_l_cache = 0;
+
     uint32_t ssm_d_conv  = 0;
     uint32_t ssm_d_inner = 0;
     uint32_t ssm_d_state = 0;
     uint32_t ssm_dt_rank = 0;
+    uint32_t ssm_dt_rank_f = 0; // low-rank gate projection width (Raon-1: 128, while n_v_heads = 40)
     uint32_t ssm_n_group = 0;
+    bool     ssm_output_gate_silu = false;
     bool     kda_safe_gate = false;
     float    kda_gate_lower_bound = 0.0f;
 
@@ -155,7 +195,58 @@ struct llama_hparams {
     uint32_t dsv4_hash_layer_count  = 0;
     float    dsv4_compress_rope_base = 0.0f;
     float    dsv4_hc_eps             = 0.0f;
+    float    hc_magnitude            = 0.0f;
+    float    situ_beta               = 4.0f;
+    float    situ_linear_beta        = 25.0f;
     std::array<uint32_t, LLAMA_MAX_LAYERS> dsv4_compress_ratios = {};
+
+    // The two compressed-stream plan slots. V4 hardcodes 4 (overlapping groups) and 128;
+    // V4.1 takes both ratios from the file and pools disjoint groups in both.
+    uint32_t dsv4_csa_ratio   = 4;
+    uint32_t dsv4_hca_ratio   = 128;
+    bool     dsv4_csa_overlap = true;
+    bool     dsv4_hca_overlap = false;
+
+    // DeepSeek-V4.1: only a few source layers compress, and the layers after each one read the
+    // same rows. For every layer these hold the layer that published what it reads, or -1. A
+    // layer whose entry is itself is a source. Index keys and the indexer top-k are shared the
+    // same way on their own sets of layers.
+    bool dsv4_shared_streams = false;
+    // V4.1: the hyper-connection mix a sublayer computes is applied by the next one, and the
+    // last FFN's mix collapses the output (no learned output head). V4 uses the same mix
+    // twice and has a head.
+    bool dsv4_hc_lag = false;
+    // V4 re-normalizes every attention head after the up projection; V4.1 normalizes only the
+    // low-rank query and the latent kv.
+    bool dsv4_q_head_norm = true;
+    std::array<int32_t, LLAMA_MAX_LAYERS> dsv41_kv_source        = {};
+    std::array<int32_t, LLAMA_MAX_LAYERS> dsv41_index_key_source = {};
+    std::array<int32_t, LLAMA_MAX_LAYERS> dsv41_topk_source      = {};
+
+    int32_t dsv41_replay_boundary = -1;   // first decoder layer: first KV source whose ratio differs from the previous one, -1 if none
+
+    int32_t  dsv4_candidate_source_layer = -1;
+    uint32_t dsv4_candidate_block_size   = 0;
+    uint32_t dsv4_candidate_topk_blocks  = 0;
+    bool dsv41_is_kv_source   (uint32_t il) const { return dsv4_shared_streams && dsv41_kv_source[il]        == (int32_t) il; }
+    bool dsv41_owns_index_k   (uint32_t il) const { return dsv4_shared_streams && dsv41_index_key_source[il] == (int32_t) il; }
+    bool dsv41_is_index_source(uint32_t il) const { return dsv4_shared_streams && dsv41_topk_source[il]      == (int32_t) il; }
+    bool dsv41_has_replay_segment() const { return dsv41_replay_boundary > 0 && dsv41_replay_boundary < (int32_t) n_layer; }
+
+    // DeepSeek-V4.1 engram: n-gram keyed tables added into the stream at a few layers
+    uint32_t engram_n_head         = 0;
+    uint32_t engram_key_length     = 0;
+    uint32_t engram_max_ngram_size = 0;
+    uint32_t engram_n_layer        = 0;
+    std::array<uint32_t, LLAMA_MAX_LAYERS> engram_layer_ids = {};
+
+    // which engram table layer il carries, or -1
+    int engram_index(uint32_t il) const {
+        for (uint32_t e = 0; e < engram_n_layer; ++e) {
+            if (engram_layer_ids[e] == il) return (int) e;
+        }
+        return -1;
+    }
 
     // qwen4exp. hc_low_rank 0 means the full-rank hyper-connection form; the
     // ple_* group is inert unless the model carries an n-gram embedding layer.
@@ -172,7 +263,7 @@ struct llama_hparams {
     std::array<uint64_t, LLAMA_MAX_PLE_HEADS> ple_head_offsets      = {};
     std::array<uint64_t, LLAMA_MAX_PLE_HEADS> ple_head_vocab_sizes  = {};
 
-	// qwen3vl deepstack
+    // qwen3vl deepstack
     uint32_t n_deepstack_layers = 0;
 
     // gemma4 per-layer embedding
@@ -196,7 +287,14 @@ struct llama_hparams {
     uint32_t dflash_selector_top_k = 0;
     float    dflash_backbone_rotary_base = 0.0f;
     bool     dflash_laguna = false;
+    bool     dflash_softcap_after_correction = false;
+    bool     dflash_target_attn_input = false;
     bool     dflash_dsv4 = false;
+    bool     dflash_dsv41 = false;  // DSV4 draft with V4.1 rules: lagged hyper-connections, no output head
+    // DSpark proposal blocks attend bidirectionally within the block and to one fixed window
+    // of the last n_swa committed positions (reference get_dspark_topk_idxs); other drafts
+    // keep the causal, per-row sliding mask
+    bool     dflash_block_bidir = false;
 
     // needed by encoder-decoder models (e.g. T5, FLAN-T5)
     // ref: https://github.com/ggerganov/llama.cpp/pull/8141
@@ -207,6 +305,7 @@ struct llama_hparams {
     enum llama_rope_scaling_type rope_scaling_type_train = LLAMA_ROPE_SCALING_TYPE_NONE;
 
     std::array<uint32_t, LLAMA_MAX_LAYERS> swa_layers;
+    std::array<uint32_t, LLAMA_MAX_LAYERS> rope_pattern;
 
     std::array<float, LLAMA_MAX_LAYERS> swiglu_limits;
     std::array<float, LLAMA_MAX_LAYERS> swiglu_limits_shared;
@@ -226,13 +325,20 @@ struct llama_hparams {
         if (this->dflash_selector_rank != other.dflash_selector_rank) return true;
         if (this->dflash_selector_top_k != other.dflash_selector_top_k) return true;
         if (this->dflash_laguna != other.dflash_laguna) return true;
+        if (this->dflash_softcap_after_correction != other.dflash_softcap_after_correction) return true;
+        if (this->dflash_target_attn_input != other.dflash_target_attn_input) return true;
         if (this->dflash_dsv4   != other.dflash_dsv4)   return true;
+        if (this->dflash_dsv41  != other.dflash_dsv41)  return true;
+        if (this->dflash_block_bidir != other.dflash_block_bidir) return true;
         if (this->n_layer       != other.n_layer)       return true;
         if (this->n_rot         != other.n_rot)         return true;
         if (this->n_swa         != other.n_swa)         return true;
         if (this->n_swa_pattern != other.n_swa_pattern) return false;
         if (this->n_embd_head_k_full != other.n_embd_head_k_full) return true;
         if (this->n_embd_head_v_full != other.n_embd_head_v_full) return true;
+        if (this->n_embd_head_k_mla_impl != other.n_embd_head_k_mla_impl) return true;
+        if (this->n_embd_head_v_mla_impl != other.n_embd_head_v_mla_impl) return true;
+        if (!is_float_close(this->f_norm_rms_eps_latent, other.f_norm_rms_eps_latent, 1e-9f)) return true;
         if (this->n_expert      != other.n_expert)      return true;
         if (this->n_expert_used != other.n_expert_used) return true;
 
@@ -247,15 +353,21 @@ struct llama_hparams {
         if (this->n_ff_exp           != other.n_ff_exp)           return true;
         if (this->n_ff_shexp         != other.n_ff_shexp)         return true;
         if (this->n_expert_shared    != other.n_expert_shared)    return true;
+        if (this->rope_pattern       != other.rope_pattern)       return true;
+        if (this->swa_layers         != other.swa_layers)         return true;
+        if (this->n_value_expert      != other.n_value_expert)      return true;
+        if (this->n_value_expert_used != other.n_value_expert_used) return true;
 
         if (this->rope_finetuned  != other.rope_finetuned)  return true;
         if (this->n_ctx_orig_yarn != other.n_ctx_orig_yarn) return true;
 
+        if (this->n_shortconv_l_cache != other.n_shortconv_l_cache) return true;
         if (this->ssm_d_conv  != other.ssm_d_conv)  return true;
         if (this->ssm_d_inner != other.ssm_d_inner) return true;
         if (this->ssm_d_state != other.ssm_d_state) return true;
         if (this->ssm_dt_rank != other.ssm_dt_rank) return true;
         if (this->ssm_n_group != other.ssm_n_group) return true;
+        if (this->use_qnext_state_layout != other.use_qnext_state_layout) return true;
         if (this->kda_safe_gate != other.kda_safe_gate) return true;
         if (this->recurrent_layer_arr != other.recurrent_layer_arr) return true;
         for (int i = 0; i < 8; ++i) {
@@ -269,10 +381,14 @@ struct llama_hparams {
         if (!is_float_close(this->f_norm_eps,            other.f_norm_eps,            EPSILON)) return true;
         if (!is_float_close(this->f_norm_rms_eps,        other.f_norm_rms_eps,        EPSILON)) return true;
         if (!is_float_close(this->kda_gate_lower_bound,  other.kda_gate_lower_bound,  EPSILON)) return true;
+        if (!is_float_close(this->hc_magnitude,          other.hc_magnitude,          EPSILON)) return true;
+        if (!is_float_close(this->situ_beta,             other.situ_beta,             EPSILON)) return true;
+        if (!is_float_close(this->situ_linear_beta,      other.situ_linear_beta,      EPSILON)) return true;
         if (!is_float_close(this->rope_attn_factor,      other.rope_attn_factor,      EPSILON)) return true;
         if (!is_float_close(this->rope_freq_base_train,  other.rope_freq_base_train,  EPSILON)) return true;
         if (!is_float_close(this->rope_freq_scale_train, other.rope_freq_scale_train, EPSILON)) return true;
         if (!is_float_close(this->expert_weights_scale,  other.expert_weights_scale,  EPSILON)) return true;
+        if (this->moe_latent_size != other.moe_latent_size) return true;
         if (!is_float_close(this->rope_yarn_log_mul,     other.rope_yarn_log_mul,     EPSILON)) return true;
         if (!is_float_close(this->f_residual_scale,      other.f_residual_scale,      EPSILON)) return true;
         if (!is_float_close(this->f_embedding_scale,     other.f_embedding_scale,     EPSILON)) return true;
@@ -282,8 +398,48 @@ struct llama_hparams {
         return false;
     }
 
+    // looped model: output_norm between passes (not after the last).
+    bool needs_loop_final_norm(int il) const {
+        return !skip_loop_final_norm && n_layer_phys > 0 &&
+               il + 1 < (int) n_layer && (il + 1) % (int) n_layer_phys == 0;
+    }
+
     bool has_kv(uint32_t il) const {
         return n_layer_kv_from_start > 0 ? il < n_layer_kv_from_start : true;
+    }
+
+    uint32_t phys_layer(uint32_t il) const {
+        if (n_loops <= 1) {
+            return il;
+        }
+        const uint32_t region = loop_end - loop_start;
+        if (il < loop_start) {
+            return il;
+        }
+        if (il < loop_start + region * n_loops) {
+            return loop_start + (il - loop_start) % region;
+        }
+        return il - region * (n_loops - 1);
+    }
+
+    uint32_t inkling_state_width(uint32_t il) const {
+        return (n_shortconv_l_cache - 1) * (n_embd_k_gqa(il) + n_embd_v_gqa(il) + 2 * n_embd);
+    }
+
+    uint32_t inkling_relative_extent(uint32_t il) const {
+        return swa_layers[il] ? n_swa : n_relative_extent;
+    }
+
+    uint32_t inkling_relative_extent_max() const {
+        return n_relative_extent > n_swa ? n_relative_extent : n_swa;
+    }
+
+    // block index of a stored layer in a file that keeps the unrolled numbering
+    uint32_t stored_layer(uint32_t il) const {
+        if (!loop_tail_sparse || loop_end <= loop_start || n_loops <= 1) {
+            return il;
+        }
+        return il >= loop_end ? il + (loop_end - loop_start) * (n_loops - 1) : il;
     }
 
     uint32_t n_head(uint32_t il = 0) const {
@@ -335,6 +491,10 @@ struct llama_hparams {
 
     uint32_t n_embd_head_v(int il) const { return swa_layers[il] ? n_embd_head_v_swa : n_embd_head_v_full; }
 
+    uint32_t n_embd_head_k_mla(int = 0) const { return n_embd_head_k_mla_impl; }
+
+    uint32_t n_embd_head_v_mla(int = 0) const { return n_embd_head_v_mla_impl; }
+
     uint32_t n_embd_k_gqa(uint32_t il = 0) const { // dimension of key embeddings across all k-v heads
         return n_head_kv(il) * n_embd_head_k(il);
     }
@@ -343,19 +503,31 @@ struct llama_hparams {
         return n_head_kv(il) * n_embd_head_v(il);
     }
 
+    // Recurrent state layout discriminator: the qnext family (Qwen3.5 DeltaNet) packs all recurrent
+    // state into the V-cache tail, while the standard Mamba family keeps the rolling conv state
+    // separate and reports it through n_embd_k_s(). Nemotron-H has ssm_n_group > 0, so the old
+    // 'ssm_n_group > 0' marker is ambiguous; this flag disambiguates. Set at the end of
+    // llm_load_hparams, default false.
+    bool use_qnext_state_layout = false;
+
     uint32_t n_embd_k_s() const { // dimension of the rolling state embeddings
-        if (ssm_n_group > 0) {
+        if (use_qnext_state_layout) {
             // qwen3next keeps all recurrent state in the V-cache tail
             return 0;
         }
         // corresponds to Mamba's conv_states size
         // TODO: maybe support other convolution strides than 1
         // NOTE: since the first column of the conv_state is shifted out each time, it's not actually needed
-        return (ssm_d_conv > 0 ? ssm_d_conv - 1 : 0) * ssm_d_inner;
+        //   Mamba-1 :  n_group = 0  =>  (d_conv - 1) * d_inner
+        //   Mamba-2 / Nemotron-H:  (d_conv - 1) * (d_inner + 2*n_group*d_state)
+        return (ssm_d_conv > 0 ? ssm_d_conv - 1 : 0) * (ssm_d_inner + 2 * ssm_n_group * ssm_d_state);
     }
 
     uint32_t n_embd_v_s() const { // dimension of the recurrent state embeddings
-        if (ssm_n_group > 0) {
+        if (n_shortconv_l_cache > 0) {
+            return (n_shortconv_l_cache - 1) * n_embd;
+        }
+        if (use_qnext_state_layout) {
             // qwen3next recurrent state packs:
             // 1) conv state: (d_conv - 1) * (2 * key_dim + value_dim)
             // 2) delta-net state: head_v_dim * head_v_dim * num_v_heads
@@ -367,7 +539,7 @@ struct llama_hparams {
             const uint32_t ssm_state_dim  = head_v_dim * head_v_dim * ssm_dt_rank;
             return conv_state_dim + ssm_state_dim;
         }
-        // corresponds to Mamba's ssm_states size
+        // corresponds to Mamba's ssm_states size (Mamba-1/2, Nemotron-H)
         return ssm_d_state * ssm_d_inner;
     }
 
@@ -396,6 +568,15 @@ struct llama_hparams {
 
     bool is_recurrent(uint32_t il) const {
         return il < n_layer ? recurrent_layer_arr[il] : false;
+    }
+
+    // per-layer expert settings: prefer the array when present
+    int32_t n_expert_used_layer(uint32_t il) const {
+        return il < n_layer && n_expert_used_arr[il] > 0 ? (int32_t) n_expert_used_arr[il] : (int32_t) n_expert_used;
+    }
+
+    int32_t n_ff_exp_layer(uint32_t il) const {
+        return il < n_layer && n_ff_exp_arr[il] > 0 ? (int32_t) n_ff_exp_arr[il] : (int32_t) n_ff_exp;
     }
 
     bool is_ple(uint32_t il) const {
@@ -463,10 +644,18 @@ struct llama_hparams {
         return std::fabs(b - a) <= abs_tol;
     }
 
+    bool has_rope(uint32_t il) const { return rope_pattern[il] > 0; }
+
     uint32_t rope_n_rot(uint32_t il) const {
         const uint32_t v = rope_dim_per_layer[il];
         return v ? v : swa_layers[il] ? n_rot_swa : n_rot;
     }
+
+    bool use_mrope() const {
+        return rope_sections[0] > 0 && rope_sections[1] > 0;
+    }
+
+    static bool is_v41_separate();
 
     static const char * rope_scaling_type_name(llama_rope_scaling_type);
 

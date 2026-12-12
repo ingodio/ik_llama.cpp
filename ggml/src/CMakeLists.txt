@@ -194,6 +194,7 @@ if (GGML_IQK_MUL_MAT)
                             iqk/iqk_gemm_floats.cpp
                             iqk/iqk_gemm_kquants.cpp
                             iqk/iqk_gemm_ktquants.cpp
+                            iqk/iqk_gemm_nt.cpp
                             iqk/iqk_gemm_iquants.cpp
                             iqk/iqk_gemm_iqk_quants.cpp
                             iqk/iqk_gemm_1bit.cpp
@@ -204,6 +205,7 @@ if (GGML_IQK_MUL_MAT)
                             iqk/iqk_gemm_floats.h
                             iqk/iqk_gemm_kquants.h
                             iqk/iqk_gemm_ktquants.h
+                            iqk/iqk_gemm_nt.h
                             iqk/iqk_gemm_iquants.h
                             iqk/iqk_gemm_iqk_quants.h
                             iqk/iqk_gemm_1bit.h
@@ -255,13 +257,23 @@ if (GGML_CUDA)
                 #set(CMAKE_CUDA_ARCHITECTURES "OFF") # use this to compile much faster, but only F16 models work
             endif()
         endif()
-        message(STATUS "Using CUDA architectures: ${CMAKE_CUDA_ARCHITECTURES}")
 
         if (GGML_MUSA)
             set(CMAKE_CUDA_COMPILER ${MUSAToolkit_MCC_EXECUTABLE})
         else()
             enable_language(CUDA)
         endif()
+
+        if (CMAKE_CUDA_ARCHITECTURES STREQUAL "native" AND CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
+            set(CMAKE_CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES_NATIVE}")
+            list(TRANSFORM CMAKE_CUDA_ARCHITECTURES REPLACE "^(120|121)((-real)?)$" "\\1a\\2")
+        endif()
+        message(STATUS "Using CUDA architectures: ${CMAKE_CUDA_ARCHITECTURES}")
+        foreach(arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
+            if (arch MATCHES "^(120|121)a(-real|-virtual)?$")
+                set_property(SOURCE ggml-cuda/nvfp4.cu APPEND PROPERTY COMPILE_DEFINITIONS "GGML_CUDA_NVFP4_${CMAKE_MATCH_1}A")
+            endif()
+        endforeach()
 
         file(GLOB   GGML_HEADERS_CUDA "ggml-cuda/*.cuh")
         list(APPEND GGML_HEADERS_CUDA "../include/ggml-cuda.h")
@@ -313,6 +325,10 @@ if (GGML_CUDA)
 
         if (GGML_CUDA_FORCE_DMMV)
             add_compile_definitions(GGML_CUDA_FORCE_DMMV)
+        endif()
+
+        if (GGML_CUDA_USE_DMMV)
+            add_compile_definitions(GGML_CUDA_USE_DMMV)
         endif()
 
         if (GGML_CUDA_FORCE_MMQ)
@@ -389,7 +405,7 @@ if (GGML_CUDA)
                 set(GGML_EXTRA_INCLUDES ${GGML_EXTRA_INCLUDES} ${NCCL_INCLUDE_DIRS})
                 add_compile_definitions(GGML_USE_NCCL)
             else()
-                message("==================== NCCL NOT found -> building wihout NCCL support")
+                message("==================== NCCL NOT found -> building without NCCL support")
             endif()
         endif()
 
@@ -505,6 +521,10 @@ if (GGML_HIPBLAS)
         add_compile_definitions(GGML_CUDA_FORCE_DMMV)
     endif()
 
+    if (GGML_CUDA_USE_DMMV)
+        add_compile_definitions(GGML_CUDA_USE_DMMV)
+    endif()
+
     if (GGML_CUDA_FORCE_MMQ)
         add_compile_definitions(GGML_CUDA_FORCE_MMQ)
     endif()
@@ -608,8 +628,9 @@ if (GGML_RPC)
         set(GGML_EXTRA_LIBS ${GGML_EXTRA_LIBS} ws2_32)
     endif()
 
-    set(GGML_HEADERS_RPC ../include/ggml-rpc.h)
-    set(GGML_SOURCES_RPC ggml-rpc.cpp)
+    set(GGML_HEADERS_RPC ../include/ggml-rpc.h ggml-rpc-transport.h)
+    set(GGML_SOURCES_RPC ggml-rpc.cpp ggml-rpc-transport.cpp)
+		
 endif()
 
 function(detect_host_compiler)
@@ -697,7 +718,7 @@ if (GGML_VULKAN)
         list(APPEND GGML_CDEF_PUBLIC GGML_USE_VULKAN)
 
         # Workaround to the "can't dereference invalidated vector iterator" bug in clang-cl debug build
-        # Posssibly relevant: https://stackoverflow.com/questions/74748276/visual-studio-no-displays-the-correct-length-of-stdvector
+        # Possibly relevant: https://stackoverflow.com/questions/74748276/visual-studio-no-displays-the-correct-length-of-stdvector
         if (MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
             add_compile_definitions(_ITERATOR_DEBUG_LEVEL=0)
         endif()
@@ -1142,11 +1163,13 @@ if (CMAKE_OSX_ARCHITECTURES      STREQUAL "arm64" OR
                 list(APPEND ARCH_FLAGS -march=native)
             endif()
             list(APPEND ARCH_FLAGS -flax-vector-conversions)
+        elseif (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND GGML_NATIVE AND NOT APPLE)
+            list(APPEND ARCH_FLAGS -mcpu=native)
         endif()
     endif()
 elseif (CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64" OR CMAKE_GENERATOR_PLATFORM_LWR MATCHES "^(x86_64|i686|amd64|x64|win32)$" OR
         (NOT CMAKE_OSX_ARCHITECTURES AND NOT CMAKE_GENERATOR_PLATFORM_LWR AND
-         CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|i686|AMD64)$"))
+         CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|i686|AMD64|amd64)$"))
     message(STATUS "x86 detected")
     if (MSVC)
         # instruction set detection for MSVC only
@@ -1230,6 +1253,14 @@ elseif (CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64" OR CMAKE_GENERATOR_PLATFORM_LW
         if (GGML_AVX512_BF16)
             list(APPEND ARCH_FLAGS -mavx512bf16)
         endif()
+        if (GGML_USE_I32GATHER)
+            message(STATUS "Prefer ZMM Gather Instructions")
+            add_compile_definitions(GGML_USE_I32GATHER)
+        endif()
+        if (GGML_CPU_INTEL_CLIENT)
+            message(STATUS "Build for Intel Client CPUs")
+            add_compile_definitions(GGML_CPU_INTEL_CLIENT)
+        endif()
     endif()
 elseif (${CMAKE_SYSTEM_PROCESSOR} MATCHES "ppc64")
     message(STATUS "PowerPC detected")
@@ -1265,6 +1296,7 @@ if (GGML_CUDA)
     endif()
 
     add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:${CUDA_FLAGS}>")
+    set_source_files_properties(ggml-cuda/kt-encoder.cu ggml-cuda/ks-encoder.cu PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-ftz=false>")
 endif()
 
 if (MINGW)
@@ -1360,7 +1392,6 @@ add_library(ggml
             ${GGML_SOURCES_IQK_MM}    ${GGML_HEADERS_IQK_MM}
             ${GGML_SOURCES_IQK}       ${GGML_HEADERS_IQK}
             ${GGML_SOURCES_CANN}      ${GGML_HEADERS_CANN}
-            ggml-aarch64.c            ggml-aarch64.h
             )
 
 if (EMSCRIPTEN)

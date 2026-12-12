@@ -1,4 +1,5 @@
 #include "llama-spec-features.h"
+#include "llama-spec-features-dflash.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -7,6 +8,18 @@
 
 #include "llama-model.h"
 #include "llama-context.h"
+
+ggml_tensor * llama_dflash_hc_mean_for_capture(ggml_context * ctx, ggml_tensor * tensor, int32_t hc_count) {
+    GGML_ASSERT(ctx != nullptr && tensor != nullptr);
+    GGML_ASSERT(hc_count > 0 && tensor->ne[1] == hc_count && tensor->ne[2] > 0);
+
+    ggml_tensor * mean = ggml_view_2d(ctx, tensor, tensor->ne[0], tensor->ne[2], tensor->nb[2], 0);
+    for (int32_t hc = 1; hc < hc_count; ++hc) {
+        mean = ggml_add(ctx, mean,
+                ggml_view_2d(ctx, tensor, tensor->ne[0], tensor->ne[2], tensor->nb[2], hc * tensor->nb[1]));
+    }
+    return ggml_scale(ctx, mean, 1.0f / (float) hc_count);
+}
 
 void llama_reset_dflash_kv_cache_state(struct llama_context * ctx) {
     if (ctx == nullptr) {
@@ -98,6 +111,10 @@ int32_t llama_model_dflash_n_target_layers(const struct llama_model * model) {
 
 int32_t llama_model_dflash_n_target_features(const struct llama_model * model) {
     return model ? (int32_t) model->hparams.dflash_n_target_features : 0;
+}
+
+bool llama_model_dflash_target_attn_input(const struct llama_model * model_dft, const struct llama_model * model_tgt) {
+    return model_dft->hparams.dflash_target_attn_input && model_tgt->arch == LLM_ARCH_QWEN4EXP;
 }
 
 int32_t llama_model_dflash_target_layer_ids(
@@ -232,8 +249,9 @@ bool llama_model_dflash_io_tensors_match(
         return false;
     }
 
+    const int32_t tok_rows = (int32_t) draft_model->tok_embd->ne[1];
     return (int32_t) draft_model->tok_embd->ne[0] == n_embd &&
-           (int32_t) draft_model->tok_embd->ne[1] == n_vocab &&
+           (tok_rows == n_vocab || tok_rows == (int32_t) draft_model->hparams.n_vocab_model) &&
            (int32_t) output->ne[0] == n_embd &&
            (int32_t) output->ne[1] == n_vocab;
 }
@@ -266,6 +284,10 @@ bool llama_model_share_dflash_io_tensors(
 
     if (draft_model->tok_embd == nullptr) {
         draft_model->tok_embd = target_model->tok_embd;
+    }
+
+    if (dflash2 && target_model->arch == LLM_ARCH_INKLING2_LOOP) {
+        draft_model->tok_norm = target_model->tok_norm;
     }
 
     if (draft_model->output == nullptr) {
@@ -467,6 +489,11 @@ static bool llama_dflash_parse_layer_id(const struct ggml_tensor * tensor, int32
         return false;
     }
 
+    if (std::strcmp(tensor->name, "l_final") == 0) {
+        layer_id = LLAMA_DFLASH_FINAL_LAYER_ID;
+        return true;
+    }
+
     static constexpr const char * prefix = "l_out-";
     if (std::strncmp(tensor->name, prefix, std::strlen(prefix)) != 0) {
         return false;
@@ -606,7 +633,8 @@ static int llama_dflash_capture_eval_callback(struct ggml_tensor * tensor, bool 
 bool llama_set_dflash_capture_layers(
         struct llama_context * ctx,
         const int32_t * layer_ids,
-        int32_t n_layers) {
+        int32_t n_layers,
+        bool attn_input) {
     if (ctx == nullptr || layer_ids == nullptr || n_layers <= 0) {
         return false;
     }
@@ -617,6 +645,7 @@ bool llama_set_dflash_capture_layers(
 
     auto capture = std::make_unique<llama_context::dflash_runtime::capture_state>();
     capture->layer_ids.assign(layer_ids, layer_ids + n_layers);
+    capture->attn_input = attn_input;
     capture->layer_rows.resize((size_t) n_layers);
     capture->layer_chunks.resize((size_t) n_layers);
     capture->layer_rows_written.assign((size_t) n_layers, 0);
@@ -662,7 +691,7 @@ void llama_clear_dflash_capture(struct llama_context * ctx) {
     }
 }
 
-void llama_begin_dflash_capture_batch(struct llama_context * ctx, int32_t expected_rows) {
+void llama_begin_dflash_capture_batch(struct llama_context * ctx, int32_t expected_rows, bool new_batch) {
     if (ctx == nullptr || !ctx->dflash.capture) {
         return;
     }
@@ -672,7 +701,9 @@ void llama_begin_dflash_capture_batch(struct llama_context * ctx, int32_t expect
         llama_synchronize(ctx);
         capture.readback_pending = false;
     }
-    capture.capture_batch_id++;
+    if (new_batch) {
+        capture.capture_batch_id++;
+    }
     capture.row_count = 0;
     capture.row_width = 0;
     capture.expected_rows = expected_rows;
@@ -903,6 +934,7 @@ bool llama_spec_get_dflash_feature_view(
     if (!llama_spec_materialize_dflash_rows_prepared(ctx, row_count, row_width, n_layers, row_indices, ctx->dflash.feature_view_buffer, view.width)) {
         return false;
     }
+    view.packed_data = ctx->dflash.feature_view_buffer.data();
 
     view.rows.reserve(batch_indices.size());
     for (int32_t batch_index : batch_indices) {
@@ -965,6 +997,7 @@ bool llama_spec_get_dflash_feature_view_for_seq(
     if (!llama_spec_materialize_dflash_rows_prepared(ctx, row_count, row_width, n_layers, row_indices, ctx->dflash.feature_view_buffer, view.width)) {
         return false;
     }
+    view.packed_data = ctx->dflash.feature_view_buffer.data();
 
     view.rows.reserve(row_indices.size());
     for (size_t i = 0; i < batch_indices.size(); ++i) {

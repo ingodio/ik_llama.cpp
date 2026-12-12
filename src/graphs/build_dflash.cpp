@@ -87,7 +87,7 @@ ggml_tensor * llm_build_context::build_dspark_logits(
     for (int64_t i = 0; i < n_tokens; ++i) {
         ggml_tensor * markov_w1 = ggml_get_rows_ext(
                 ctx0, model.dspark_markov_w1, previous, true, false);
-        ggml_tensor * markov_bias = ggml_mul_mat(ctx0, model.dspark_markov_w2, markov_w1);
+        ggml_tensor * markov_bias = llm_build_mm(model, ctx0, model.dspark_markov_w2, markov_w1);
         ggml_tensor * base_row = ggml_view_2d(
                 ctx0,
                 base_logits,
@@ -362,7 +362,7 @@ ggml_cgraph * llm_build_context::build_dflash() {
     const int64_t n_embd_head_k = hparams.n_embd_head_k(0);
     const int64_t n_embd_head_v = hparams.n_embd_head_v(0);
     const int64_t n_target_features = hparams.dflash_n_target_features;
-    const bool is_dflash2 = model.arch == LLM_ARCH_DFLASH2;
+    const bool is_dflash2 = model.arch == LLM_ARCH_DFLASH2 || hparams.dflash_selector_rank > 0;
     const int64_t ctx_len = lctx.dflash.visible_cross_ctx > 0
             ? (int64_t) lctx.dflash.visible_cross_ctx
             : std::max<int64_t>(1, (int64_t) cparams.n_ctx - (int64_t) hparams.dflash_block_size);
@@ -427,6 +427,10 @@ ggml_cgraph * llm_build_context::build_dflash() {
     GGML_ASSERT(tok_embd != nullptr);
 
     ggml_tensor * inpL = llm_build_inp_embd(ctx0, lctx, hparams, batch, tok_embd, cb);
+    if (batch.token && model.tok_norm) {
+        inpL = ggml_fused_rms_norm(ctx0, inpL, model.tok_norm, norm_rms_eps);
+        cb(inpL, "norm", 0);
+    }
     ggml_tensor * inp_pos = build_inp_pos();
     ggml_tensor * inp_out_ids = (!llm_arch_requires_all_graph_output_rows(model.arch) &&
             n_tokens > 1 && n_outputs < n_tokens) ? build_inp_out_ids() : nullptr;
@@ -547,7 +551,7 @@ ggml_cgraph * llm_build_context::build_dflash() {
         }
         cb(cur, "flash_attn", il);
         ggml_build_forward_expand(gf, cur);
-        // Somethiong goes wrong with thisi optimization.
+        // Something goes wrong with this optimization.
         // I guess, the cross context does not mingle well with it.
         //if (use_swa) {
         //    cur->op_params[4] = hparams.n_swa;
@@ -621,7 +625,7 @@ ggml_cgraph * llm_build_context::build_dflash() {
         if (hparams.f_logit_scale != 0.0f) {
             result = ggml_scale(ctx0, result, hparams.f_logit_scale);
         }
-        if (hparams.f_final_logit_softcapping > 0.0f) {
+        if (!hparams.dflash_softcap_after_correction && hparams.f_final_logit_softcapping > 0.0f) {
             result = ggml_softcap(ctx0, result,
                     1.0f / hparams.f_final_logit_softcapping,
                     hparams.f_final_logit_softcapping);
@@ -687,6 +691,10 @@ ggml_cgraph * llm_build_context::build_dflash() {
 
             ggml_tensor * row = ggml_reshape_2d(ctx0, scores, lattice_width, 1);
             packed = ggml_concat(ctx0, packed, row, 1);
+        }
+        if (hparams.dflash_softcap_after_correction && hparams.f_final_logit_softcapping > 0.0f) {
+            packed = ggml_softcap(ctx0, packed, 1.0f / hparams.f_final_logit_softcapping,
+                    hparams.f_final_logit_softcapping);
         }
 
         cb(packed, "dflash2_lattice", -1);
