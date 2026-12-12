@@ -20,7 +20,6 @@
 #include "llama-mmap.h"
 #include "llama-model-loader.h"
 #include "llama-model.h"
-#include "llama-numa.h"
 #include "llama-build-context.h"
 #include "llama-cparams.h"
 #include "llama-hparams.h"
@@ -35,7 +34,6 @@
 #include "unicode.h"
 
 #include "ggml.h"
-#include "ggml-numa.h"
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
 #include "ggml-backend.h"
@@ -104,7 +102,6 @@ void llama_set_mtp_n_heads(struct llama_context * ctx, int32_t mtp_n_heads);
 #include <algorithm>
 #include <cassert>
 #include <cctype>
-#include <cerrno>
 #include <cfloat>
 #include <cinttypes>
 #include <climits>
@@ -430,7 +427,6 @@ static const char * llama_expert_gating_func_name(llm_expert_gating_func_type ty
 }
 
 llama_model::~llama_model() {
-    llama_numa_free_model_copies(*this);
     for (struct ggml_context * ctx : ctxs) {
         ggml_free(ctx);
     }
@@ -1889,13 +1885,6 @@ static bool llama_kv_cache_init(
                 LLAMA_LOG_ERROR("%s: failed to allocate buffer for kv cache\n", __func__);
                 return false;
             }
-            // --numa shard: node policy of the buffer and of the recurrent state's head ranges, before the clear
-            try {
-                llama_numa_preplace_kv(cache, hparams, buf);
-            } catch (...) {
-                ggml_backend_buffer_free(buf);   // not owned by cache.bufs yet
-                throw;
-            }
             ggml_backend_buffer_clear(buf, 0);
             LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
             cache.bufs.push_back(buf);
@@ -1927,11 +1916,6 @@ static bool llama_kv_cache_init(
         }
     }
 #endif
-
-    // --numa shard: a copy of the KV cache per node (writes are replicated in the graph, reads are node-local)
-    if (!llama_numa_copy_kv_cache(cache, hparams)) {
-        return false;
-    }
 
     return true;
 }
@@ -2573,12 +2557,8 @@ bool  llama_kv_cache::llama_ckpt_mode_equal(llama_ckpt_data ckpt_type, int mode)
     return ckpt.selected_spec_mode == mode;
 }
 
-bool llama_kv_cache::per_step_alloc(const llama_model & model, int max_tokens, int n_threads) {
+bool llama_kv_cache::per_step_alloc(const llama_model & model, int max_tokens) {
     if (ckpt.per_step_max_allocated >= max_tokens) {
-        // reused: place again if the batch thread count changed (the writer partition depends on it)
-        if (n_threads > 0 && n_threads != ckpt.per_step_numa_threads) {
-            llama_per_step_numa_report(llama_per_step_numa_bind(ckpt, model, ckpt.per_step_max_allocated, n_threads, "reuse"));
-        }
         return true;
     }
 
@@ -2738,6 +2718,7 @@ bool llama_kv_cache::per_step_alloc(const llama_model & model, int max_tokens, i
             ckpt.release_per_step();
             return false;
         }
+        ggml_backend_buffer_clear(buf, 0);
         LLAMA_LOG_INFO("%s: %10s per-step buffer = %8.2f MiB (max_tokens=%d)\n", __func__,
                        ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf) / 1024.0 / 1024.0, max_tokens);
         ckpt.per_step_ctxs.push_back(ctx);
@@ -2745,12 +2726,6 @@ bool llama_kv_cache::per_step_alloc(const llama_model & model, int max_tokens, i
     }
 
     ckpt.per_step_max_allocated = max_tokens;
-    // bind before the first touch, then clear (the clear populates the pages on their node)
-    const llama_ckpt_numa_plan numa_plan = llama_per_step_numa_bind(ckpt, model, max_tokens, n_threads, "alloc");
-    for (ggml_backend_buffer_t b : ckpt.per_step_bufs) {
-        ggml_backend_buffer_clear(b, 0);
-    }
-    llama_per_step_numa_report(numa_plan);
     return true;
 }
 
@@ -2871,7 +2846,6 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data
         ggml_backend_synchronize(backend);
     }
 
-
     size_t host_bytes = 0;
     for (const auto & c : host_copies) host_bytes += c.bytes;
     if (host_bytes >= (1u << 20) && ggml_parallel_host_copy(host_copies.data(), (int) host_copies.size())) {
@@ -2901,9 +2875,7 @@ static void llama_kv_cache_clear(struct llama_kv_cache & cache) {
     for (auto & buf : cache.bufs) {
         ggml_backend_buffer_clear(buf, 0);
     }
-    // the clear zeroes node 0's copy only
-    llama_numa_resync_kv(cache, true);
-//    llama_glm5next_kpool_forget_all(cache);
+    llama_glm5next_kpool_forget_all(cache);
 }
 
 static bool llama_kv_cache_seq_rm(
@@ -5819,7 +5791,7 @@ static bool llm_load_tensors(
                     throw std::runtime_error("unable to allocate backend buffer");
                 }
                 model.bufs.push_back(buf);
-                if (use_mlock && !ggml_numa_shard_active() && ggml_backend_buffer_is_host(buf) && !ggml_backend_buffer_is_multi_buffer(buf)) {
+                if (use_mlock && ggml_backend_buffer_is_host(buf) && !ggml_backend_buffer_is_multi_buffer(buf)) {
                     model.mlock_bufs.emplace_back(new llama_mlock);
                     auto & mlock_buf = model.mlock_bufs.back();
                     mlock_buf->init   (ggml_backend_buffer_get_base(buf));
@@ -5939,23 +5911,6 @@ static bool llm_load_tensors(
     for (ggml_context * ctx : model.ctxs) {
         for (auto * cur = ggml_get_first_tensor(ctx); cur != NULL; cur = ggml_get_next_tensor(ctx, cur)) {
             model.tensors_by_name.emplace_back(ggml_get_name(cur), cur);
-        }
-    }
-
-    // Plan plain CPU buffers together; other host backends retain their own placement.
-    // mlock faults pages in, so shard must establish the policy before locking as well as reading.
-    if (!dry_run && ggml_numa_shard_active()) {
-        if (!llama_numa_prepare_weight_load(model)) {
-            throw std::runtime_error("NUMA shard: weight placement before loading failed");
-        }
-        if (use_mlock) {
-            for (auto buf : model.bufs) {
-                if (!ggml_backend_buffer_is_host(buf) || ggml_backend_buffer_is_multi_buffer(buf)) continue;
-                model.mlock_bufs.emplace_back(new llama_mlock);
-                auto & lock = model.mlock_bufs.back();
-                lock->init(ggml_backend_buffer_get_base(buf));
-                lock->grow_to(ggml_backend_buffer_get_size(buf));
-            }
         }
     }
 
@@ -6177,11 +6132,6 @@ static bool llm_load_tensors(
 // Returns 0 on success, -1 on error, and -2 on cancellation via llama_progress_callback
 static int llama_model_load(const std::string & fname, llama_model & model, llama_model_params & params) {
     try {
-        // --numa shard copies the weights from owned (non-mmap) buffers after repacking
-        if (params.use_mmap && ggml_numa_shard_active()) {
-            LLAMA_LOG_INFO("%s: NUMA shard: using --no-mmap\n", __func__);
-            params.use_mmap = false;
-        }
         llama_model_loader ml(fname, params.ncmoe, params.use_mmap, params.check_tensors,
                 params.repack_tensors, params.use_thp, params.merge_qkv, params.merge_up_gate_exps,
                 params.defer_experts,
@@ -9447,9 +9397,6 @@ static int32_t llama_kv_cache_update_internal(struct llama_context & lctx) {
 
             llama_graph_compute(lctx, gf, lctx.cparams.n_threads);
 
-            // the K-shift rotates k_l in place, bypassing the graph copy replication: update the node copies
-            llama_numa_resync_kv(lctx.kv_self, false);
-
             need_reserve = true;
         }
 
@@ -10145,10 +10092,6 @@ static void llama_repack_up_gate_exps(llama_context & lctx) {
         }
     }
     if (!needs_repack) return;
-    if (ggml_numa_shard_active() && !model.numa_copy_bufs.empty()) {
-        GGML_ABORT("--numa shard: up/gate expert repacking requested after the weights were sharded; "
-                   "create a single context per model");
-    }
 
     std::vector<char> aux_buffer_up, aux_buffer_gate, aux_buffer_up_gate;
     for (int il = 0; il < int(model.layers.size()); ++il) {
@@ -11012,20 +10955,7 @@ struct llama_context * llama_init_from_model(
                 LLAMA_LOG_INFO("%s: pipeline parallelism enabled (n_copies=%d)\n", __func__, ggml_backend_sched_get_n_copies(ctx->sched));
             }
 
-            if (ggml_numa_shard_active() && (cparams.prefetch_experts || cparams.moe_cache_size > 0)) {
-                LLAMA_LOG_ERROR("%s: --numa shard does not support expert prefetch or the MoE cache\n", __func__);
-                llama_free(ctx);
-                return nullptr;
-            }
-
             llama_repack_up_gate_exps(*ctx);
-
-            // --numa shard: place the (now final) weights before building graphs
-            if (!llama_numa_place_weights(ctx->model)) {
-                LLAMA_LOG_ERROR("%s: NUMA shard placement of the model weights failed\n", __func__);
-                llama_free(ctx);
-                return nullptr;
-            }
 
             if (cparams.moe_cache_size > 0) {
                 try {
@@ -11931,7 +11861,7 @@ static bool alloc_conv_windows(llama_kv_cache & kv, int history, int max_tokens)
     return true;
 }
 
-static bool spec_ckpt_try_per_step(llama_kv_cache & kv, const llama_model & model, llama_ckpt_data ckpt_type, int max_tokens, int n_threads) {
+static bool spec_ckpt_try_per_step(llama_kv_cache & kv, const llama_model & model, llama_ckpt_data ckpt_type, int max_tokens) {
     if (model.arch == LLM_ARCH_INKLING2_LOOP || model.arch == LLM_ARCH_LFM2) {
         return ckpt_type.type == LLAMA_CHECKPOINT_SPEC && kv.checkpoint_alloc_shadows(ckpt_type) &&
             alloc_conv_windows(kv, model.hparams.n_shortconv_l_cache - 1, max_tokens);
@@ -11977,7 +11907,7 @@ static bool spec_ckpt_try_per_step(llama_kv_cache & kv, const llama_model & mode
     }
 
 
-    if (!kv.per_step_alloc(model, max_tokens, n_threads)) {
+    if (!kv.per_step_alloc(model, max_tokens)) {
         kv.save_per_step_ssm = false;
         return false;
     }
@@ -12101,7 +12031,7 @@ int llama_spec_ckpt_init(struct llama_context * ctx, llama_ckpt_data ckpt_type, 
     const auto prepare_per_step = [&]() {
         return is_dsv4
             ? llama_dsv4_spec_ckpt_prepare(ctx, ckpt_type, LLAMA_SPEC_CKPT_PER_STEP, max_tokens)
-            : spec_ckpt_try_per_step(kv, ctx->model, ckpt_type, max_tokens, (int) ctx->cparams.n_threads_batch);
+            : spec_ckpt_try_per_step(kv, ctx->model, ckpt_type, max_tokens);
     };
     const auto prepare_gpu_fallback = [&]() {
         // the standard Mamba-2 layout keeps the conv window in k_l; checkpoint_alloc_shadows
@@ -14138,8 +14068,6 @@ struct llama_data_read {
                 }
             }
         }
-        // the restore wrote node 0's KV copy directly: update the other nodes' copies
-        llama_numa_resync_kv(kv_self, true);
         return true;
     }
 
