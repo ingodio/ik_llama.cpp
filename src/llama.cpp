@@ -720,6 +720,9 @@ bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fi
     if (qsa_pooled_stale) return false; // the rebuild needs a graph with the full pooling window
     auto the_prev = cparams.mtp_op_type == MTP_OP_NONE ? prev.get() : prev_mtp.get();
     if (!the_prev || !the_prev->graph) return false;
+    if (inp_kpool_win_pools != nullptr && inp_kpool_win_pools->ne[0] != kpool_n_win) {
+        return false; // that graph pools another number of k-pools than this ubatch needs
+    }
     if (u_batch.embd) return false;
     if (seq_fingerprint != the_prev->seq_fingerprint) return false;
     if (model_state_hash != the_prev->model_state_hash) return false;
@@ -803,6 +806,10 @@ bool llama_context::update_cache_copies() {
     const int n_layer = model.mtp && cparams.mtp_op_type != MTP_OP_NONE ?
         model.hparams.n_layer : model.hparams.n_layer - model.hparams.nextn_predict_layers; //cache_copies.size()/2;
     auto layer_has_attention_kv = [&](int il) {
+        // Dory alternates attention (even physical module) and MLP (odd); MLP modules have no KV
+        if (model.arch == LLM_ARCH_DORY) {
+            return model.hparams.phys_layer(il) % 2 == 0;
+        }
         return !model.hparams.is_recurrent(il);
     };
 
@@ -1266,6 +1273,36 @@ static bool llama_mtp_tail_uses_layer_cache(const llama_model & model) {
          model.arch == LLM_ARCH_STEP35);
 }
 
+// GLM5NEXT pooled-key cache: kp_l row b no longer holds a valid key
+static void llama_glm5next_kpool_forget(llama_kv_cache & kv, int64_t r, int32_t b) {
+    int32_t * rec = kv.kp_cells.data() + (int64_t) b * r;
+    for (int64_t j = 0; j < r; ++j) {
+        if (rec[j] >= 0 && kv.kp_row_of[rec[j]] == b) {
+            kv.kp_row_of[rec[j]] = -1;
+        }
+        rec[j] = -1;
+    }
+}
+
+// kp_l row b now holds the key pooled from these r cells
+static void llama_glm5next_kpool_record(llama_kv_cache & kv, int64_t r, int32_t b, const int32_t * cells) {
+    llama_glm5next_kpool_forget(kv, r, b);
+    int32_t * rec = kv.kp_cells.data() + (int64_t) b * r;
+    for (int64_t j = 0; j < r; ++j) {
+        // a cell backs one row at most
+        if (kv.kp_row_of[cells[j]] >= 0 && kv.kp_row_of[cells[j]] != b) {
+            llama_glm5next_kpool_forget(kv, r, kv.kp_row_of[cells[j]]);
+        }
+        kv.kp_row_of[cells[j]] = b;
+        rec[j] = cells[j];
+    }
+}
+
+static void llama_glm5next_kpool_forget_all(llama_kv_cache & kv) {
+    std::fill(kv.kp_cells.begin(),  kv.kp_cells.end(),  -1);
+    std::fill(kv.kp_row_of.begin(), kv.kp_row_of.end(), -1);
+}
+
 static bool llama_kv_cache_init(
              struct llama_kv_cache & cache,
                const llama_context * ctx,
@@ -1469,9 +1506,16 @@ static bool llama_kv_cache_init(
     if (has_glm_dsa_indexer || has_openpangu_dsa_indexer || has_qwen4exp_indexer || has_minimax_m3_indexer) {
         cache.kr_l.resize(n_layer, nullptr);
     }
-    if (has_qwen4exp_indexer) {
+    // GLM5NEXT keeps the pooled k-pool keys in kp_l, so that the graph pools only the pools that changed.
+    // LLAMA_GLM5NEXT_KPOOL_CACHE=0 keeps the former graph, which pools every pool on each evaluation.
+    static const bool glm5next_kpool_cache = []{ const char * e = getenv("LLAMA_GLM5NEXT_KPOOL_CACHE"); return !e || atoi(e) != 0; }();
+    const bool has_glm5next_kpool_cache = glm5next_kpool_cache &&
+        model.arch == LLM_ARCH_GLM5NEXT && hparams.indexer_head_size > 0 && hparams.indexer_block_size > 1 && cparams.dsa;
+    if (has_qwen4exp_indexer || has_glm5next_kpool_cache) {
         cache.kp_l.resize(n_layer, nullptr);
     }
+    cache.kp_cells.clear();
+    cache.kp_row_of.clear();
 
     std::vector<size_t> mem_split(model.splits.size(), 0);
 
@@ -1491,6 +1535,11 @@ static bool llama_kv_cache_init(
     int n_kv_active_layers = 0;
     const int n_mtp_first_layer = hparams.n_layer - hparams.nextn_predict_layers;
     for (int i = 0; i < (int) n_layer; i++) {
+        if (model.arch == LLM_ARCH_DORY && i%2 != 0) {
+            cache.k_l.push_back(nullptr);
+            cache.v_l.push_back(nullptr);
+            continue;
+        }
         // For MTP-only context, skip KV allocation for non-MTP layers
         if (cparams.mtp_op_type != MTP_OP_NONE && i < n_mtp_first_layer) {
             cache.k_l.push_back(nullptr);
@@ -1599,6 +1648,14 @@ static bool llama_kv_cache_init(
                 ggml_tensor * kr = ggml_new_tensor_2d(ctx, idx_type_k, idx_row, kv_size);
                 ggml_format_name(kr, "cache_kr_l%d", i);
                 cache.kr_l[i] = kr;
+                // the NextN layer is evaluated by the MTP context only
+                if (has_glm5next_kpool_cache && (!is_mtp_tail_layer || cparams.mtp_op_type != MTP_OP_NONE)) {
+                    // F32 whatever the indexer cache type: a cached key must be the value the graph would pool again
+                    ggml_tensor * kp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hparams.indexer_head_size,
+                            kv_size/hparams.indexer_block_size);
+                    ggml_format_name(kp, "cache_kp_l%d", i);
+                    cache.kp_l[i] = kp;
+                }
             }
             if (!cparams.flash_attn && cparams.mla_attn == 1) {
                 ggml_tensor * kvt = ggml_new_tensor_1d(ctx, cache.type_v, kv_lora_rank*kv_size);
@@ -1805,6 +1862,18 @@ static bool llama_kv_cache_init(
         GGML_ABORT("fatal error");
     }
 
+    if (has_glm5next_kpool_cache) {
+        bool has_kp = false;
+        for (auto kp : cache.kp_l) {
+            has_kp = has_kp || kp != nullptr;
+        }
+        if (!has_kp) {
+            cache.kp_l.clear(); // no layer of this context scores k-pools
+        } else {
+            cache.kp_cells.assign((size_t) hparams.indexer_block_size * (kv_size / hparams.indexer_block_size), -1);
+            cache.kp_row_of.assign(kv_size, -1);
+        }
+    }
 
     // allocate tensors and initialize the buffers to avoid NaNs in the padding
     for (auto it : ctx_map) {
@@ -2834,6 +2903,7 @@ static void llama_kv_cache_clear(struct llama_kv_cache & cache) {
     }
     // the clear zeroes node 0's copy only
     llama_numa_resync_kv(cache, true);
+//    llama_glm5next_kpool_forget_all(cache);
 }
 
 static bool llama_kv_cache_seq_rm(
@@ -4453,6 +4523,120 @@ static void llm_scale_gate_inp_s(llama_model & model, bool uses_mmap) {
     }
 }
 
+// Dory (nGPT): fold the constant per-channel rescales into their vectors once at
+// load instead of recomputing them on every graph pass (the looped stack visits
+// each physical module n_loops times):
+//   sqk'     = (attn_qk_scale   * sqrt(head_dim)/init_std)^2
+//   s_gate'  = (attn_gate_scale * n_embd^0.25/init_std)^2
+//   rate     = |residual_alpha  * alpha_init/init_std|
+//   logit_s' = output_scale     / init_std
+// Stored as F32 and computed with the same float ops the runtime ggml_scale /
+// ggml_sqr / ggml_abs used, so logits are bit-identical. build_dory then just
+// multiplies by the folded weight.
+static void llm_fold_dory_scales(llama_model & model) {
+    const auto & hparams = model.hparams;
+    const float init_std     = hparams.f_norm_eps;
+    // same constants build_dory used: the context scalar is n_embd_head_k(0)
+    const float sqk_scale    = std::sqrt((float) hparams.n_embd_head_k(0)) / init_std;
+    const float s_gate_scale = std::pow((float) hparams.n_embd, 0.25f) / init_std;
+    const float lambda_scale = hparams.f_norm_rms_eps / init_std;
+    const float logit_factor = 1.0f / init_std;
+
+    // per-tensor transform: SQUARE = (x*c)^2, ABS_SCALE = |x*c|, SCALE = x*c
+    enum fold_kind { SQUARE, ABS_SCALE, SCALE };
+    struct fold_entry { ggml_tensor * t; float c; fold_kind kind; };
+
+    // loop slots alias the physical tensors — fold each distinct tensor once
+    std::unordered_set<const ggml_tensor *> seen;
+    std::vector<fold_entry> todo;
+    for (auto & l : model.layers) {
+        for (const auto & tc : {fold_entry{l.attn_qk_scale,   sqk_scale,    SQUARE},
+                                fold_entry{l.attn_gate_scale, s_gate_scale, SQUARE},
+                                fold_entry{l.attn_resid_alpha, lambda_scale, ABS_SCALE},
+                                fold_entry{l.ffn_resid_alpha,  lambda_scale, ABS_SCALE}}) {
+            if (tc.t && !seen.count(tc.t)) {
+                seen.insert(tc.t);
+                todo.push_back(tc);
+            }
+        }
+    }
+    if (model.output_s && !seen.count(model.output_s)) {
+        seen.insert(model.output_s);
+        todo.push_back(fold_entry{model.output_s, logit_factor, SCALE});
+    }
+    if (todo.empty()) {
+        return;
+    }
+
+    // folded F32 vectors live in aux_buffer: mmap pages are read-only and
+    // BF16 -> F32 grows, so host tensors are never rewritten in place
+    size_t n_floats = 0;
+    for (const auto & tc : todo) {
+        GGML_ASSERT(tc.t->extra == nullptr); // Dory does not support -sm graph splits
+        n_floats += ggml_nelements(tc.t);
+    }
+    const size_t host_begin = model.aux_buffer.size();
+    model.aux_buffer.resize(host_begin + n_floats);
+    float * host_ptr = model.aux_buffer.data() + host_begin;
+
+    for (const auto & tc : todo) {
+        ggml_tensor * t = tc.t;
+        const float c = tc.c;
+        const int64_t n = ggml_nelements(t);
+        const auto tt = ggml_internal_get_type_traits(t->type);
+
+        std::vector<float> vals(n);
+        const void * src = t->data;
+        std::vector<uint8_t> raw;
+        if (!ggml_backend_buffer_is_host(t->buffer)) {
+            raw.resize(ggml_nbytes(t));
+            ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+            src = raw.data();
+        }
+        if (t->type == GGML_TYPE_F32) {
+            std::memcpy(vals.data(), src, n*sizeof(float)); // F32 has no to_float
+        } else {
+            GGML_ASSERT(tt.to_float != nullptr);
+            tt.to_float(src, vals.data(), n);
+        }
+        for (int64_t i = 0; i < n; ++i) {
+            vals[i] *= c;
+            if (tc.kind == SQUARE)         vals[i] *= vals[i];
+            else if (tc.kind == ABS_SCALE) vals[i] = std::fabs(vals[i]);
+        }
+
+        // Switch to F32 BEFORE any write: the device branch below calls
+        // ggml_backend_tensor_set(), whose bounds check uses ggml_nbytes(t) --
+        // still the original (e.g. BF16) size until type/nb are updated.
+        t->type  = GGML_TYPE_F32;
+        t->nb[0] = sizeof(float);
+        for (int j = 1; j < GGML_MAX_DIMS; ++j) {
+            t->nb[j] = t->nb[j-1]*t->ne[j-1];
+        }
+
+        if (ggml_backend_buffer_is_host(t->buffer)) {
+            std::memcpy(host_ptr, vals.data(), n*sizeof(float));
+            t->data = host_ptr;
+            host_ptr += n;
+        } else {
+            // the old device buffer is sized for the original (possibly BF16)
+            // type; allocate a fresh F32 one of the same buft, owned via model.bufs
+            ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(
+                    ggml_backend_buffer_get_type(t->buffer), n*sizeof(float));
+            if (!buf) {
+                throw std::runtime_error("dory: failed to allocate folded scale buffer");
+            }
+            ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            model.bufs.push_back(buf);
+            t->buffer = buf;
+            t->data   = ggml_backend_buffer_get_base(buf);
+            ggml_backend_tensor_set(t, vals.data(), 0, n*sizeof(float));
+        }
+    }
+    LLAMA_LOG_INFO("============ %s: folded constant nGPT rescales into %zu vectors (now F32)\n",
+            __func__, todo.size());
+}
+
 // Mainline GGUFs store the MiniMax-M3 indexer projections as F32, although their values are usually exact in BF16.
 static void llm_minimaxm3_indexer_to_bf16(llama_model & model, bool uses_mmap) {
     std::vector<ggml_tensor *> exact;
@@ -5863,6 +6047,9 @@ static bool llm_load_tensors(
     if (model.arch == LLM_ARCH_GEMMA4) {
         llm_scale_gate_inp_s(model, use_mmap_buffer);
     }
+    if (!dry_run && model.arch == LLM_ARCH_DORY) {
+        llm_fold_dory_scales(model);
+    }
     if (!dry_run && model.arch == LLM_ARCH_MINIMAX_M3 && model.dsa) {
         llm_minimaxm3_indexer_to_bf16(model, ml.use_mmap);
     }
@@ -6426,6 +6613,47 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                 }
             }
         }
+
+        // pooled-key window: the pools llama_glm5next_kpool_plan() found changed. A short window repeats
+        // its last entry (pool 0 when nothing changed), so the scatter writes one value twice
+        if (lctx.inp_kpool_win_cells) {
+            GGML_ASSERT(ggml_backend_buffer_is_host(lctx.inp_kpool_win_cells->buffer));
+            GGML_ASSERT(ggml_backend_buffer_is_host(lctx.inp_kpool_win_pools->buffer));
+
+            auto & kv = lctx.kv_self;
+            const int64_t n_win = lctx.inp_kpool_win_pools->ne[0];
+            int32_t * dst_win_cells = (int32_t *) lctx.inp_kpool_win_cells->data;
+            int32_t * dst_win_pools = (int32_t *) lctx.inp_kpool_win_pools->data;
+
+            // a graph built without a plan has the full window and pools every pool in order
+            const auto & touched = lctx.kpool_touched;
+            const bool planned = lctx.kpool_n_win == n_win && (int64_t) lctx.kpool_clean.size() == n_pool &&
+                    (int64_t) touched.size() <= n_win;
+            GGML_ASSERT((planned || n_win == n_pool) && "k-pool window does not match the plan for this ubatch");
+
+            for (int64_t w = 0; w < n_win; ++w) {
+                const int32_t b = !planned ? (int32_t) w
+                                : touched.empty() ? 0 : touched[std::min<size_t>(w, touched.size() - 1)];
+                dst_win_pools[w] = b;
+                std::copy_n(dst_pool_cells + (int64_t) b * r, r, dst_win_cells + w * r);
+            }
+            // remember the cells each row is pooled from: only for a pool without a duplicated or missing
+            // position, and only when the graph writes every kp_l tensor of this context
+            int32_t n_kp = 0;
+            for (auto kp : kv.kp_l) {
+                n_kp += kp != nullptr;
+            }
+            const bool record = planned && lctx.kpool_n_scatter == n_kp;
+            for (int64_t w = 0; w < n_win; ++w) {
+                const int32_t b = dst_win_pools[w];
+                if (record && lctx.kpool_clean[b]) {
+                    llama_glm5next_kpool_record(kv, r, b, dst_win_cells + w * r);
+                } else {
+                    llama_glm5next_kpool_forget(kv, r, b);
+                }
+            }
+            lctx.kpool_n_win = 0;
+        }
     }
 
     if (lctx.inp_msa_cells) {
@@ -6561,33 +6789,47 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         for (int32_t j = 0; j < n_kv; ++j) {
             base_bias[j] = blk_of[j] < 0 ? h_inf : h_zero;
         }
-        const llama_seq_id seq0 = batch.n_tokens > 0 ? batch.seq_id[0][0] : 0;
-        std::vector<uint8_t> in_seq0(n_kv);
-        for (int32_t j = 0; j < n_kv; ++j) {
-            in_seq0[j] = kv_self.cells[j].has_seq_id(seq0);
+
+        // 1. Collect active cells per sequence ID appearing in `batch` and build flat cell -> ordinal lookup
+        std::unordered_map<llama_seq_id, std::vector<int32_t>> seq_ord_tables;
+        for (int32_t i = 0; i < n_tokens; ++i) {
+            const llama_seq_id s = batch.seq_id[i][0];
+            if (seq_ord_tables.find(s) == seq_ord_tables.end()) {
+                std::vector<int32_t> ord_of_cell(n_kv, -1);
+                int32_t ord = 0;
+                for (int32_t j = 0; j < n_kv; ++j) {
+                    if (!kv_self.cells[j].is_empty() && kv_self.cells[j].has_seq_id(s)) {
+                        ord_of_cell[j] = ord++;
+                    }
+                }
+                seq_ord_tables.emplace(s, std::move(ord_of_cell));
+            }
         }
+
         auto fill_bias = [&](int32_t i0, int32_t i1) {
             for (int32_t i = i0; i < i1; ++i) {
-                // n_kv times n_tokens reaches 2^31 at the model's full context, so index wide
-                ggml_half * cur_bias = dst_bias + (size_t) i*n_kv;
+                ggml_half * cur_bias = dst_bias + (size_t) i * n_kv;
 
-                const llama_pos    q          = batch.pos[i];
-                const llama_seq_id seq        = batch.seq_id[i][0];
-                const llama_pos    tail_start = (q + 1)/r*r;
+                const llama_pos    q           = batch.pos[i];
+                const llama_seq_id seq         = batch.seq_id[i][0];
+                const int32_t *    ord_of_cell = seq_ord_tables[seq].data();
+                const int32_t      qc          = (int32_t) kv_self.head + i;
+                const int32_t      tail_start  = ((qc + 1) / r) * r;
 
                 const llama_pos * pos_j  = cell_pos.data();
                 const ggml_half * base_j = base_bias.data();
-                auto visible = [&](int32_t j) {
-                    return pos_j[j] >= 0 && pos_j[j] <= q && (seq == seq0 ? in_seq0[j] : kv_self.cells[j].has_seq_id(seq));
-                };
+
                 for (int32_t j = 0; j < n_kv; ++j) {
-                    cur_bias[j] = !visible(j) ? h_inf
-                                : pos_j[j] >= tail_start ? h_boost // max. fp16 value in case math is done with fp16 precision
-                                : base_j[j];
+                    const int32_t j_ord = ord_of_cell[j];
+                    const bool vis = (j_ord >= 0) && (pos_j[j] >= 0) && (pos_j[j] <= q);
+                    cur_bias[j] = !vis ? h_inf : j >= tail_start && j <= qc ? h_boost : base_j[j];
                 }
-                int32_t n_spare = r - 1 - (q + 1 - tail_start);
+
+                int32_t n_spare = (r - 1) - (qc + 1 - tail_start);
                 for (int32_t j = n_kv - 1; j >= 0 && n_spare > 0; --j) {
-                    if (!visible(j)) {
+                    const int32_t j_ord = ord_of_cell[j];
+                    const bool vis = (j_ord >= 0) && (pos_j[j] >= 0) && (pos_j[j] <= q);
+                    if (!vis) {
                         cur_bias[j] = h_boost;
                         --n_spare;
                     }
@@ -7939,6 +8181,74 @@ static bool prepare_mtp_graph_inputs(
     return true;
 }
 
+// GLM5NEXT pooled-key cache: find the k-pools that have to be pooled again for this ubatch.
+// kv_self.kp_l row b holds the pooled indexer key of the cells at positions [b*kpool, (b+1)*kpool).
+// It is valid until the ubatch writes one of these cells or the pool is made of other cells
+// (sequence edits, a shift, defrag), which kv_self.kp_cells shows; qsa_pooled_stale (restored
+// state, defrag) drops all rows. Runs after find_slot and before can_reuse_graph().
+static void llama_glm5next_kpool_plan(llama_context & lctx, const llama_batch & u_batch) {
+    auto & kv = lctx.kv_self;
+    lctx.kpool_n_win = 0;
+    lctx.kpool_touched.clear();
+    if (lctx.model.arch != LLM_ARCH_GLM5NEXT || kv.kp_l.empty()) {
+        return;
+    }
+    const int64_t r      = lctx.model.hparams.indexer_block_size;
+    const int64_t n_kv   = kv.n;
+    const int64_t n_pool = n_kv / r;
+    if (n_pool <= 0) {
+        return;
+    }
+
+    if (lctx.qsa_pooled_stale) {
+        llama_glm5next_kpool_forget_all(kv);
+        lctx.qsa_pooled_stale = false;
+    }
+    // the graph overwrites the indexer rows of the cells [head, head + n_tokens)
+    for (int64_t c = kv.head; c < (int64_t) kv.head + u_batch.n_tokens && c < (int64_t) kv.kp_row_of.size(); ++c) {
+        if (kv.kp_row_of[c] >= 0) {
+            llama_glm5next_kpool_forget(kv, r, kv.kp_row_of[c]);
+        }
+    }
+
+    // the member cells of every pool, as llama_set_inputs() maps them for the graph
+    auto & cells = lctx.kpool_scratch;
+    cells.assign((size_t) (r * n_pool), -1);
+    std::vector<int32_t> filled(n_pool, 0);
+    for (int64_t i = 0; i < n_kv; ++i) {
+        const llama_pos pos = kv.cells[i].pos;
+        if (pos < 0) {
+            continue;
+        }
+        const int64_t b = pos / r;
+        if (b >= n_pool) {
+            continue;
+        }
+        cells[b * r + pos % r] = (int32_t) i;
+        filled[b]++;
+    }
+
+    // only a pool of exactly r cells is ranked. It keeps its row when the row was pooled from these
+    // very cells; r cells that leave a position empty hold a duplicate, such a pool is pooled every time
+    lctx.kpool_clean.assign(n_pool, 0);
+    for (int64_t b = 0; b < n_pool; ++b) {
+        if (filled[b] != (int32_t) r) {
+            continue;
+        }
+        const int32_t * cur = cells.data() + b * r;
+        const bool clean = std::find(cur, cur + r, -1) == cur + r;
+        lctx.kpool_clean[b] = clean;
+        if (!clean || !std::equal(cur, cur + r, kv.kp_cells.data() + b * r)) {
+            lctx.kpool_touched.push_back((int32_t) b);
+        }
+    }
+
+    // one sequence decoded in order touches (n_tokens + r - 1)/r + 1 pools at most, so graphs of equal
+    // n_tokens keep one shape and can be reused. Anything beyond that takes the full window
+    const int64_t n_std = std::min<int64_t>(n_pool, (u_batch.n_tokens + r - 1)/r + 1);
+    lctx.kpool_n_win = (int32_t) ((int64_t) lctx.kpool_touched.size() <= n_std ? n_std : n_pool);
+}
+
 // decode a batch of tokens by evaluating the transformer
 //
 //   - lctx:      llama context
@@ -8250,6 +8560,7 @@ static int llama_decode_internal(
             if (llm_arch_is_dsv4(lctx.model.arch) && !llama_prepare_dsv4_graph_inputs(lctx, u_batch, false, false)) {
                 return GGML_STATUS_FAILED;
             }
+            llama_glm5next_kpool_plan(lctx, u_batch);
         }
 
 #if IK_PRINT_TIMING
@@ -11184,6 +11495,7 @@ enum llama_rope_type llama_rope_type(const struct llama_model * model) {
         case LLM_ARCH_LFM2MOE:
         case LLM_ARCH_LFM3:
         case LLM_ARCH_SPARK2_5:
+        case LLM_ARCH_DORY:
             return LLAMA_ROPE_TYPE_NEOX;
 
         case LLM_ARCH_QWEN2VL:
