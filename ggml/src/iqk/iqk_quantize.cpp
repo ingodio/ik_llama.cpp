@@ -17,6 +17,7 @@
 #include "iqk_gemm_ktquants.h"
 
 #include <vector>
+#include <deque>
 #include <utility>
 #include <cstdint>
 #include <cmath>
@@ -2327,7 +2328,7 @@ void vec_dot_iq2_kl_q8_k(int n, float * s, size_t bs, const void * vx, size_t bx
 namespace {
 template <int block_size, int nmap>
 inline void best_index_avx2(float id, const int8_t * values, const float * f_values, const int8_t * k_simple_index,
-        const __m256 * vx, __m256 * vq) {
+        int nval, const __m256 * vx, __m256 * vq) {
     static_assert(block_size == 32 || block_size == 16);
     auto vid = _mm256_set1_ps(id);
     auto flip = _mm256_set1_ps(-0.0f);
@@ -2343,8 +2344,11 @@ inline void best_index_avx2(float id, const int8_t * values, const float * f_val
         auto tab_m0 = _mm256_i32gather_epi32((const int32_t *)k_simple_index, vidx_m, 1);
         tab_p0 = _mm256_and_si256(tab_p0, _mm256_set1_epi32(0xff));
         tab_m0 = _mm256_and_si256(tab_m0, _mm256_set1_epi32(0xff));
-        auto tab_p1 = _mm256_add_epi32(tab_p0, _mm256_set1_epi32(1));
-        auto tab_m1 = _mm256_add_epi32(tab_m0, _mm256_set1_epi32(1));
+        auto max_idx = _mm256_set1_epi32(nval - 1);
+        tab_p0 = _mm256_min_epi32(tab_p0, max_idx);
+        tab_m0 = _mm256_min_epi32(tab_m0, max_idx);
+        auto tab_p1 = _mm256_min_epi32(_mm256_add_epi32(tab_p0, _mm256_set1_epi32(1)), max_idx);
+        auto tab_m1 = _mm256_min_epi32(_mm256_add_epi32(tab_m0, _mm256_set1_epi32(1)), max_idx);
         auto cand0_p = _mm256_castsi256_ps(_mm256_i32gather_epi32((const int32_t *)f_values, tab_p0,  4));
         auto cand1_p = _mm256_castsi256_ps(_mm256_i32gather_epi32((const int32_t *)f_values, tab_p1,  4));
         auto cand0_m = _mm256_castsi256_ps(_mm256_i32gather_epi32((const int32_t *)f_values, tab_m0,  4));
@@ -2359,9 +2363,9 @@ inline void best_index_avx2(float id, const int8_t * values, const float * f_val
 }
 template <int block_size, int nmap>
 inline bool evaluate_block_avx2(float id, const int8_t * values, const float * f_values, const int8_t * k_simple_index,
-        const __m256 * vx, const __m256 * vw, float & d, float & best) {
+        int nval, const __m256 * vx, const __m256 * vw, float & d, float & best) {
     __m256  vq[block_size/4];
-    best_index_avx2<block_size, nmap>(id, values, f_values, k_simple_index, vx, vq);
+    best_index_avx2<block_size, nmap>(id, values, f_values, k_simple_index, nval, vx, vq);
     __m256 sumqx_p = _mm256_setzero_ps(), sumq2_p = _mm256_setzero_ps();
     __m256 sumqx_m = _mm256_setzero_ps(), sumq2_m = _mm256_setzero_ps();
     for (int i = 0; i < block_size/8; ++i) {
@@ -2421,20 +2425,20 @@ std::tuple<float, float, bool> find_best_scale_avx2(int nval, const int8_t * val
     float id = 1/d;
     bool is_shifted = false;
     float best = 0;
-    (void)evaluate_block_avx2<block_size, nmap>(id, values, f_values, k_simple_index, vx, vw, d, best);
+    (void)evaluate_block_avx2<block_size, nmap>(id, values, f_values, k_simple_index, nval, vx, vw, d, best);
     for (int itry = -ntry; itry <= ntry; ++itry) {
         id = (step*itry + values[0])/max;
-        if (evaluate_block_avx2<block_size, nmap>(id, values, f_values, k_simple_index, vx, vw, d, best)) {
+        if (evaluate_block_avx2<block_size, nmap>(id, values, f_values, k_simple_index, nval, vx, vw, d, best)) {
             is_shifted = false;
         }
         id = (step*itry + values[nval])/max;
-        if (evaluate_block_avx2<block_size, nmap>(id, values+nval, f_values+nval, k_simple_index, vx, vw, d, best)) {
+        if (evaluate_block_avx2<block_size, nmap>(id, values+nval, f_values+nval, k_simple_index, nval, vx, vw, d, best)) {
             is_shifted = true;
         }
     }
     if (final_step) {
         int shifted = is_shifted ? nval : 0;
-        evaluate_block_avx2<block_size, nmap>(id, values + shifted, f_values + shifted, k_simple_index, vx, vw, d, best);
+        evaluate_block_avx2<block_size, nmap>(id, values + shifted, f_values + shifted, k_simple_index, nval, vx, vw, d, best);
     }
     return {d, best, is_shifted};
 }
@@ -12811,38 +12815,69 @@ template <typename C> size_t nt_quantize(const float * src, void * dst, int64_t 
 }
 
 template <typename C> size_t nt_quantize_batched(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix,
-        iqk_nt_search_t search, void * ctx, int max_rows, int nthread) {
+        iqk_nt_search_t search, iqk_nt_wait_t wait, void * ctx, int max_rows, int nthread) {
     GGML_ASSERT(n_per_row%C::kBlock == 0 && n_per_row <= 65536);
     if (max_rows < 1 || nrows < 1) return 0;
     const int n = (int)n_per_row;
     const size_t row_size = ggml_row_size(C::type, n_per_row);
     const auto & L = C::labels();
     NTTensor<C> T(n, imatrix);
-    const int64_t R = std::min<int64_t>(max_rows, nrows);
+    const int64_t R = std::min<int64_t>(max_rows, nrows), H = nrows <= R ? (R + 1)/2 : R/2;
+    if (H < 1) return 0;
     std::vector<typename C::EncState> st(R);
     std::vector<float> xs(R*n), ws(R*n), xn(R*n), ww(R*n);
     std::vector<uint8_t> sym(R*n);
     nthread = std::max(1, nthread);
-    for (int64_t r0 = 0; r0 < nrows; r0 += R) {
-        const int64_t nr = std::min(R, nrows - r0);
-        nt_parallel(nr, nthread, [&] (int64_t i) {
+    const int64_t ngroup = (nrows + H - 1)/H;
+    struct Job { int64_t group; int pass; };
+    std::deque<Job> inflight;
+    auto rows_of = [&] (int64_t j) { return std::min(H, nrows - j*H); };
+    auto prepare = [&] (int64_t j) {
+        const int64_t b0 = (j%2)*H;
+        nt_parallel(rows_of(j), nthread, [&] (int64_t k) {
             thread_local std::vector<float> h, w;
             h.resize(n); w.resize(n);
-            T.prepare(src + (r0 + i)*n, h.data(), w.data(), xs.data() + i*n, ws.data() + i*n);
+            const int64_t i = b0 + k;
+            T.prepare(src + (j*H + k)*n, h.data(), w.data(), xs.data() + i*n, ws.data() + i*n);
             C::enc_init(L, xs.data() + i*n, ws.data() + i*n, n, st[i]);
         });
-        for (int pass = 0; pass < 2; ++pass) {
-            nt_parallel(nr, nthread, [&] (int64_t i) {
-                C::enc_targets(st[i], xs.data() + i*n, ws.data() + i*n, n, xn.data() + i*n, ww.data() + i*n);
-            });
-            if (search(ctx, xn.data(), ww.data(), (int)nr, n, sym.data()) != 0) return 0;
-            nt_parallel(nr, nthread, [&] (int64_t i) {
-                C::enc_finish(L, xs.data() + i*n, ws.data() + i*n, n, sym.data() + i*n, st[i]);
-            });
-        }
-        nt_parallel(nr, nthread, [&] (int64_t i) {
-            C::pack(n, st[i].d_best, st[i].q_best.data(), C::best(st[i]), (uint8_t *)dst + (r0 + i)*row_size);
+    };
+    auto launch = [&] (int64_t j, int pass) {
+        const int64_t b0 = (j%2)*H, nr = rows_of(j);
+        nt_parallel(nr, nthread, [&] (int64_t k) {
+            const int64_t i = b0 + k;
+            C::enc_targets(st[i], xs.data() + i*n, ws.data() + i*n, n, xn.data() + i*n, ww.data() + i*n);
         });
+        inflight.push_back({j, pass});
+        return search(ctx, (int)(j%2), (int)b0, xn.data() + b0*n, ww.data() + b0*n, (int)nr, n, sym.data() + b0*n);
+    };
+    for (int64_t j = 0; j < std::min<int64_t>(2, ngroup); ++j) {
+        prepare(j);
+        if (launch(j, 0) != 0) return 0;
+    }
+    int64_t next = std::min<int64_t>(2, ngroup);
+    while (!inflight.empty()) {
+        const Job job = inflight.front();
+        inflight.pop_front();
+        const int64_t j = job.group, b0 = (j%2)*H, nr = rows_of(j);
+        if (wait(ctx, (int)(j%2)) != 0) return 0;
+        nt_parallel(nr, nthread, [&] (int64_t k) {
+            const int64_t i = b0 + k;
+            C::enc_finish(L, xs.data() + i*n, ws.data() + i*n, n, sym.data() + i*n, st[i]);
+        });
+        if (job.pass == 0) {
+            if (launch(j, 1) != 0) return 0;
+            continue;
+        }
+        nt_parallel(nr, nthread, [&] (int64_t k) {
+            const int64_t i = b0 + k;
+            C::pack(n, st[i].d_best, st[i].q_best.data(), C::best(st[i]), (uint8_t *)dst + (j*H + k)*row_size);
+        });
+        if (next < ngroup) {
+            prepare(next);
+            if (launch(next, 0) != 0) return 0;
+            ++next;
+        }
     }
     return nrows*row_size;
 }
@@ -12855,8 +12890,8 @@ size_t quantize_iq4_nt(const float * src, void * dst, int64_t nrows, int64_t n_p
 }
 
 size_t iqk_quantize_iq4_nt_batched(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix,
-        iqk_nt_search_t search, void * ctx, int max_rows, int nthread) {
-    return nt_quantize_batched<Nt4Codec>(src, dst, nrows, n_per_row, imatrix, search, ctx, max_rows, nthread);
+        iqk_nt_search_t search, iqk_nt_wait_t wait, void * ctx, int max_rows, int nthread) {
+    return nt_quantize_batched<Nt4Codec>(src, dst, nrows, n_per_row, imatrix, search, wait, ctx, max_rows, nthread);
 }
 
 const int8_t * iqk_nt4_label_table(void) {
@@ -12946,8 +12981,8 @@ void vec_dot_iq4_nt_q8_k128(int n, float * s, size_t bs, const void * vx, size_t
 }
 
 size_t iqk_quantize_iq3_nt_batched(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix,
-        iqk_nt_search_t search, void * ctx, int max_rows, int nthread) {
-    return nt_quantize_batched<Nt3Codec>(src, dst, nrows, n_per_row, imatrix, search, ctx, max_rows, nthread);
+        iqk_nt_search_t search, iqk_nt_wait_t wait, void * ctx, int max_rows, int nthread) {
+    return nt_quantize_batched<Nt3Codec>(src, dst, nrows, n_per_row, imatrix, search, wait, ctx, max_rows, nthread);
 }
 
 const int8_t * iqk_nt3_label_table(void) {

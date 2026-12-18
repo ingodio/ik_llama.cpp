@@ -19,7 +19,7 @@ static ggml_tensor * qwen4exp_grouped_rms(
 
 static bool qwen4exp_has_lora(llama_context & lctx, ggml_tensor * w) {
     for (auto & it : lctx.lora_adapters) {
-        if (it.first->get_weight(w)) return true;
+        if (it.first->get_weight(w) || (w->view_src && it.first->get_weight(w->view_src))) return true;
     }
     return false;
 }
@@ -349,6 +349,8 @@ static ggml_tensor * qwen4exp_qsa_mask(
     // again: n_tokens consecutive cells span n_tokens/r, plus one when the run straddles
     const int32_t n_win = multi_seq || lctx.qsa_pooled_stale ? n_blocks : std::min(n_blocks, (n_tokens + r - 1)/r + 1);
 
+    const int32_t top_k_cells = lctx.cparams.dsa_top_k > 0 ? lctx.cparams.dsa_top_k : (int32_t) hparams.indexer_top_k;
+    const int32_t width = top_k_cells + r - 1;
     llama_context::qsa_input * inp = nullptr;
     for (auto & q : lctx.inp_qsa) {
         if (q.ratio == (int32_t) r) {
@@ -360,10 +362,15 @@ static ggml_tensor * qwen4exp_qsa_mask(
         lctx.inp_qsa.emplace_back();
         inp = &lctx.inp_qsa.back();
         inp->ratio      = (int32_t) r;
+        inp->top_k_cells = top_k_cells;
         if (!multi_seq) {
             inp->cell_blk = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_kv);
             inp->bias = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_kv, n_tokens);
             inp->cut_mask = inp->bias;
+            if (n_tokens >= r && lctx.cparams.fused_idx_topk && width < n_kv && top_k_cells % r == 0) {
+                int nbmask = (n_blocks + 31)/32;
+                inp->blk_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, nbmask + r, n_tokens);
+            }
         }
         inp->win_blocks = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_win);
         inp->win_cells  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, r*n_win);
@@ -377,7 +384,7 @@ static ggml_tensor * qwen4exp_qsa_mask(
         cb(inp->win_cells,  "qsa_win_cells",  -1);
         cb(inp->win_pos,    "qsa_win_pos",    -1);
         if (inp->head_w) cb(inp->head_w, "qsa_head_w", -1);
-        for (ggml_tensor * t : {inp->cell_blk, inp->bias, inp->win_blocks, inp->win_cells, inp->win_pos, inp->head_w}) {
+        for (ggml_tensor * t : {inp->cell_blk, inp->bias, inp->win_blocks, inp->win_cells, inp->win_pos, inp->head_w, inp->blk_mask}) {
             if (!t) continue;
             ggml_set_input(t);
             ggml_build_forward_expand(gf, t);
@@ -431,8 +438,6 @@ static ggml_tensor * qwen4exp_qsa_mask(
 
     // at n_kv the cut keeps every cell and scoring cannot change the mask. The pooling above
     // still had to run: it is the only chance these blocks get to enter the cache
-    const int32_t top_k_cells = lctx.cparams.dsa_top_k > 0 ? lctx.cparams.dsa_top_k : (int32_t) hparams.indexer_top_k;
-    const int32_t width = top_k_cells + r - 1;
     if (width >= n_kv) {
         ggml_build_forward_expand(gf, kp_all);
         return KQ_mask;
@@ -490,6 +495,7 @@ static ggml_tensor * qwen4exp_qsa_mask(
     if (lctx.cparams.fused_idx_topk) {
         ggml_tensor * fused = ggml_indexer_topk(ctx0, pooled, q, inp->head_w, cut_mask, inp->cell_blk,
                 GGML_UNARY_OP_RELU, width, r, false, nullptr);
+        fused->src[6] = inp->blk_mask;
         cb(fused, "qsa_top_k", il);
         ggml_build_forward_expand(gf, fused);
         ggml_tensor * mask = ggml_indexer_mask(ctx0, KQ_mask, fused);
@@ -595,7 +601,9 @@ static bool qwen4exp_qsa_gather(
     ggml_tensor * tail = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_pad*KQ_mask->ne[1] - width);
     tail = ggml_fill_inplace(ctx0, tail, -INFINITY);
     m = ggml_concat(ctx0, ggml_reshape_1d(ctx0, m, width), tail, 0);
+    cb(m, "m_concat", il);
     m = ggml_cast(ctx0, m, GGML_TYPE_F16);
+    cb(m, "m_cast", il);
     *mask_out = ggml_reshape_2d(ctx0, m, n_pad, KQ_mask->ne[1]);
     cb(*mask_out, "qsa_mask_sel", il);
 

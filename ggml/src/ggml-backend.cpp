@@ -1,6 +1,9 @@
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
+#ifdef GGML_NUMA_SHARD
+#include "ggml-numa-impl.h"
+#endif
 #include "ggml-rpc.h"
 #include "ggml-moe-prefetch.h"
 
@@ -710,6 +713,11 @@ GGML_CALL static ggml_backend_buffer_t ggml_backend_cpu_buffer_type_alloc_buffer
         fprintf(stderr, "%s: failed to allocate buffer of size %zu\n", __func__, size);
         return NULL;
     }
+#ifdef GGML_NUMA_SHARD
+    if (size >= (32u << 20)) {
+        ggml_numa_advise_huge_pages(data, size, true);   // --numa shard only: weights, KV, checkpoints
+    }
+#endif
 
     return ggml_backend_buffer_init(buft, cpu_backend_buffer_i, data, size);
 }
@@ -2098,7 +2106,10 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 #ifndef NDEBUG
         fprintf(stderr, "%s: failed to allocate graph, reserving (backend_ids_changed = %d)\n", __func__, backend_ids_changed);
 #endif
-        ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
+        if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
+            fprintf(stderr, "%s: failed to reserve graph\n", __func__);
+            return false;
+        }
         if (!ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
             fprintf(stderr, "%s: failed to allocate graph\n", __func__);
             return false;
@@ -2114,6 +2125,9 @@ static bool ggml_backend_sched_copy_inputs(ggml_backend_sched_t sched, ggml_back
     constexpr bool k_set_sync = false;
     int split_backend_id = split->backend_id;
     ggml_backend_t split_backend = sched->backends[split_backend_id];
+#ifdef GGML_NUMA_SHARD
+    if (!ggml_numa_any_sharded(split->inputs, split->n_inputs))
+#endif
     if (split_backend->iface.cpy_all_inputs) {
         ggml_tensor * copies[GGML_SCHED_MAX_SPLIT_INPUTS];
         for (int j = 0; j < split->n_inputs; ++j) copies[j] = tensor_copy(split->inputs[j], split_backend_id, sched->cur_copy);
@@ -2232,6 +2246,12 @@ static bool ggml_backend_sched_copy_inputs(ggml_backend_sched_t sched, ggml_back
                         const size_t padding = 512;
                         const size_t padding_end = last_id < n_expert - 1 ? std::min<size_t>(expert_size, padding) : 0;
 
+#ifdef GGML_NUMA_SHARD
+                        // The MoE cache is disabled with shard. Upload from the owners.
+                        if (ggml_numa_upload_sharded(split_backend, input_cpy, input, expert_offset, expert_size_copy + padding_end)) {
+                            return;
+                        }
+#endif
                         const ggml_tensor * token_input = node->op == GGML_OP_MUL_MAT_ID ? node->src[1] : node->src[2];
                         const int64_t n_tokens = token_input ? token_input->ne[2] : 0;
                         const bool valid_token_geometry = token_input && ids_tensor &&
@@ -2308,9 +2328,18 @@ static bool ggml_backend_sched_copy_inputs(ggml_backend_sched_t sched, ggml_back
 
                 } else {
                     auto copy_size = ggml_nbytes(input);
+#ifdef GGML_NUMA_SHARD
+                    if (ggml_numa_upload_sharded(split_backend, input_cpy, input, 0, copy_size)) {
+                        continue;
+                    }
+#endif
                     ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, copy_size);
                 }
 
+#ifdef GGML_NUMA_SHARD
+            } else if (ggml_numa_upload_sharded(split_backend, input_cpy, input, 0, ggml_nbytes(input))) {
+                continue;
+#endif
             } else
                 // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
                 // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
@@ -2945,6 +2974,7 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
     ggml_backend_sched_split_graph(sched, measure_graph);
 
     if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
+        ggml_backend_sched_reset(sched);
         return false;
     }
 

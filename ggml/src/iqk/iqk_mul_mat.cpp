@@ -1734,7 +1734,7 @@ bool iqk_flash_attn_impl_nomask(int int_type_k, int int_type_v,
         const float * q, const void * k, const void * v,
         const float * sinksf, int sink_stride,
         float scale, float softcap, float * qkv,
-        float * M, float * S, const IQKRelBias & bias) {
+        float * M, float * S, IQKRelBias * bias) {
     static thread_local std::vector<ggml_fp16_t> zero_mask;
     static thread_local std::vector<ggml_fp16_t> mask_pad;
     static thread_local std::vector<char> kv_pad;
@@ -1817,12 +1817,12 @@ bool iqk_flash_attn_impl(int int_type_k,         // type of k
                          float         scale,    // scale applied before softmax
                          float         softcap,  // if > 0, a "soft-cap" operation is applied before softmax
                          float       * qkv,      // v*softmax(scale*(k*q))
-                         float * M, float * S, const IQKRelBias & bias) {
+                         float * M, float * S, IQKRelBias * bias) {
 
     if (nk1 <= 0) return false;
     if (!iqk_fa_shape_supported(Dk, Dv)) return false;
 
-    if (bias.rs) {
+    if (bias && bias->rs) {
         if (!mask || nk1%32 != 0 || Dk != 128 || Dv != 128) return false;
         return iqk_fa_128_128_bias(int_type_k, int_type_v, nq1, nk1, stride_q, stride_k, stride_v, stride_m, stride_qkv,
                 q, k, v, mask, scale, softcap, qkv, sinksf, sink_stride, M, S, bias);
@@ -2395,6 +2395,42 @@ void iqk_indexer_group_keep(int n_kv, int n_b, int group_size, int n_top_groups,
     }
 }
 
+static void iqk_indexer_select_blocks(int n_blocks, int nneed, int r, float * score, int32_t * blocks,
+        const uint32_t * bmask, const ggml_half * bias, int n_kv, int32_t * result) {
+    for (int j = 0; j < n_blocks; ++j) {
+        if ((bmask[j >> 5] & (1u << (j & 31))) == 0) score[j] = -INFINITY;
+        blocks[j] = j;
+    }
+    auto better = [score] (int32_t a, int32_t b) { return score[a] > score[b] || (score[a] == score[b] && a < b); };
+    std::nth_element(blocks, blocks + nneed, blocks + n_blocks, better);
+    for (int j = 0; j < nneed; ++j) {
+        for (int k = 0; k < r; ++k) result[r*j + k] = blocks[j]*r + k;
+    }
+    auto extra = bmask + (n_blocks + 31)/32;
+    for (int k = 0; k < r-1; ++k) result[r*nneed + k] = extra[k];
+    if (!extra[r-1]) return;
+
+    const int limit = r*nneed;
+    int n = 0;
+    for (int j = 0; j < limit; ++j) {
+        int cell = result[j];
+        if (bias[cell] == 0) result[n++] = cell;
+    }
+    // nth_element already placed the first runner-up at nneed
+    for (int j = nneed; n < limit && j < n_blocks; ++j) {
+        if (j > nneed) std::iter_swap(blocks + j, std::min_element(blocks + j, blocks + n_blocks, better));
+        if (score[blocks[j]] == -INFINITY) break;
+        for (int k = 0; k < r && n < limit; ++k) {
+            int cell = blocks[j]*r + k;
+            if (bias[cell] == 0) result[n++] = cell;
+        }
+    }
+    const ggml_half h_inf = ggml_fp32_to_fp16(-INFINITY);
+    for (int j = 0; n < limit && j < n_kv; ++j) {
+        if (bias[j] == h_inf) result[n++] = j;
+    }
+}
+
 void iqk_indexer_mask_row(const struct ggml_tensor * m, int iq, int first, int n, float * y) {
     auto row = (const char *)m->data + iq*m->nb[1];
     if (m->type == GGML_TYPE_F32) {
@@ -2651,6 +2687,7 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
     const int  group_size    = (int) dst->op_params[1];
     const bool select_groups = dst->op_params[2] != 0;
     auto c = select_groups ? nullptr : dst->src[4];
+    auto bm = dst->src[6];
     auto top_k_out = select_groups ? dst->src[5] : nullptr;
     if (k->ne[2] != 1 || k->ne[3] != 1) return false;
     int n_kv = iqk_indexer_n_kv(dst);
@@ -2762,6 +2799,7 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
         //auto idx_aux = idx_inf + k->ne[1];
         //auto counts  = idx_aux + k->ne[1];
         for (int iq = ith; iq < q->ne[2]; iq += nth) {
+            auto bmask = (c && bm) ? (const uint32_t *)((const char *)bm->data + iq*bm->nb[1]) : nullptr;
             auto this_q = (const char *)q->data + iq*q->nb[2];
             auto this_w = (const float *)((const char *)w->data + w->nb[1]*iq);
             bool done = false;
@@ -2769,7 +2807,7 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
             if (false && c && m->type == GGML_TYPE_F16 && group_size > 1) {
                 // Something is wrong with this code (and that's why the 'false && ...').
                 // Do you see the bug?
-                // If you do, fix it! It saves a buch of computations when we have multiple sequences.
+                // If you do, fix it! It saves a bunch of computations when we have multiple sequences.
                 const ggml_half h_boost = ggml_fp32_to_fp16(65504.f);
                 auto row = (const uint16_t *)((const char *)m->data + iq*m->nb[1]);
                 auto frow = (const ggml_half *)row;
@@ -2813,6 +2851,9 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                 auto k_repacked = (float *)(sorted + n_kv);
                 auto kq_local = k_repacked + 32*k->ne[0];
                 for (int ik = first_k; ik < last_k; ik += 32) {
+                    if (bmask && bmask[ik/32] == 0) {
+                        continue;
+                    }
                     iqk_repack_f16(32, k->ne[0], (const char *)k->data + k->nb[1]*ik, k->nb[1], k_repacked);
                     for (int iq = 0; iq < (int)q->ne[1]; iq += 8) {
                         iqk_mul_f32_f32_r<8>(k->ne[0], 32, q->nb[1]/sizeof(float), k_repacked,
@@ -2914,9 +2955,15 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                 }
                 continue;
             }
+            if (bmask && k->ne[1] > n_top_k / group_size) {
+                auto result = (int32_t *)((char *)dst->data + dst->nb[1]*iq);
+                iqk_indexer_select_blocks(k->ne[1], n_top_k/group_size, group_size, score, sorted, bmask,
+                        (const ggml_half *)((const char *)m->data + iq*m->nb[1]), n_kv, result);
+                continue;
+            }
             for (int j = 0; j < n_kv; ++j) sorted[j] = j;
             if (c) {
-                if (m->type == GGML_TYPE_F16 && group_size > 1) {
+                if (m->type == GGML_TYPE_F16 && group_size > 1 && n_top_k % group_size == group_size - 1) {
                     const ggml_half h_boost = ggml_fp32_to_fp16(65504.f);
                     auto row = (const uint16_t *)((const char *)m->data + iq*m->nb[1]);
                     auto frow = (const ggml_half *)row;
@@ -2936,7 +2983,7 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                             auto aux = (int *)score_c;
                             first_visible /= group_size;
                             for (int j = 0; j < nhave; ++j) aux[j] = first_visible + j;
-                            //std::nth_element is slightly faster than std::partial_sort. Living it here commented out so we remember we tried.
+                            //std::nth_element is slightly faster than std::partial_sort. Leaving it here commented out so we remember we tried.
                             //std::partial_sort(aux, aux + nneed, aux + std::min<int>(k->ne[1], nhave+1), [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
                             std::nth_element(aux, aux + nneed, aux + nhave, [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
                             for (int j = 0; j < nneed; ++j) {
@@ -3065,10 +3112,22 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
             }
             continue;
         }
+        auto bmask = c && bm ? (const uint32_t *)((const char *)bm->data + iq*bm->nb[1]) : nullptr;
+        if (bmask && k->ne[1] > n_top_k/group_size) {
+            if (ith == 0) {
+                auto result = (int32_t *)((char *)dst->data + dst->nb[1]*iq);
+                iqk_indexer_select_blocks(k->ne[1], n_top_k/group_size, group_size, score, (int32_t *)score_c, bmask,
+                        (const ggml_half *)((const char *)m->data + iq*m->nb[1]), n_kv, result);
+            }
+            if (iq + 1 < q->ne[2]) {
+                barrier(barrier_data);
+            }
+            continue;
+        }
         if (ith == 0) {
             bool done = false;
             if (c) {
-                if (m->type == GGML_TYPE_F16 && group_size > 1) {
+                if (m->type == GGML_TYPE_F16 && group_size > 1 && n_top_k % group_size == group_size - 1) {
                     const ggml_half h_boost = ggml_fp32_to_fp16(65504.f);
                     auto row = (const uint16_t *)((const char *)m->data + iq*m->nb[1]);
                     auto frow = (const ggml_half *)row;
@@ -3090,7 +3149,7 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                             first_visible /= group_size;
                             auto aux = (int *)score_c;
                             for (int j = 0; j < nhave; ++j) aux[j] = first_visible + j;
-                            //std::nth_element is slightly faster than std::partial_sort. Living it here commented out so we remember we tried.
+                            //std::nth_element is slightly faster than std::partial_sort. Leaving it here commented out so we remember we tried.
                             //std::partial_sort(aux, aux + nneed, aux + std::min<int>(k->ne[1], nhave+1), [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
                             std::nth_element(aux, aux + nneed, aux + nhave, [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
                             for (int j = 0; j < nneed; ++j) {
