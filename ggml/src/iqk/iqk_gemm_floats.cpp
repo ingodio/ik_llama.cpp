@@ -594,11 +594,11 @@ static void mul_mat_bf16_r16_f32_T(int n, const char * cx, size_t bx, int ix0, c
 template <int nrc_y>
 static void mul_mat_bf16_r16_f32(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
     GGML_ASSERT(nrc_x%16 == 0);
-#ifndef GGML_CPU_INTEL_CLIENT
     int ix = 0;
+#ifndef GGML_CPU_INTEL_CLIENT
     for (; ix + 32 <= nrc_x; ix += 32) mul_mat_bf16_r16_f32_T<nrc_y, 2>(n, (const char *)vx, bx, ix, info);
     if (ix < nrc_x)
-#endif        
+#endif
         mul_mat_bf16_r16_f32_T<nrc_y, 1>(n, (const char *)vx, bx, ix, info);
 }
 
