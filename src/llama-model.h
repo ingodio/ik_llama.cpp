@@ -444,6 +444,15 @@ struct llama_layer {
     struct ggml_tensor * ffn_routed_down = nullptr;
     struct ggml_tensor * ffn_routed_norm = nullptr;
 
+    struct ggml_tensor * hc_attn_read = nullptr;
+    struct ggml_tensor * hc_attn_mix = nullptr;
+    struct ggml_tensor * hc_attn_write = nullptr;
+    struct ggml_tensor * hc_ffn_read = nullptr;
+    struct ggml_tensor * hc_ffn_mix = nullptr;
+    struct ggml_tensor * hc_ffn_write = nullptr;
+    struct ggml_tensor * hc_moe_read = nullptr;
+    struct ggml_tensor * ffn_pre_exp_norm = nullptr;
+
     // DSA (deepseek sparse attention)
     struct ggml_tensor * indexer_k_norm   = nullptr;
     struct ggml_tensor * indexer_k_norm_b = nullptr;
@@ -478,6 +487,7 @@ struct llama_layer {
     struct ggml_tensor * indexer_q_proj   = nullptr;
     struct ggml_tensor * indexer_k_proj   = nullptr;
     struct ggml_tensor * indexer_q_norm   = nullptr;
+    struct ggml_tensor * indexer_q_norm_b = nullptr;
 
     // qwen4exp per-layer n-gram embedding (PLE); present on ple layers only
     struct ggml_tensor * ple_key          = nullptr;
@@ -641,6 +651,7 @@ struct llama_model {
     struct ggml_tensor * dspark_conf_proj_b = nullptr;
 
     struct ggml_tensor * output_norm;
+    struct ggml_tensor * hc_head_read = nullptr;
     struct ggml_tensor * output_res_score;
     struct ggml_tensor * output_norm_b;
     struct ggml_tensor * output;
@@ -858,6 +869,7 @@ struct llama_model {
             || arch == LLM_ARCH_RICURSIVE
             || arch == LLM_ARCH_INKLING2_LOOP
             || arch == LLM_ARCH_DORY
+            || arch == LLM_ARCH_MUSE_GLIMMER
             || supports_dflash_swa_compress() ;
     }
 

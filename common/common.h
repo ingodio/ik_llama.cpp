@@ -145,7 +145,8 @@ enum common_webui {
 enum common_checkpoint_eviction {
     COMMON_CHECKPOINT_EVICTION_AUTO,
     COMMON_CHECKPOINT_EVICTION_FIFO,
-    COMMON_CHECKPOINT_EVICTION_VARIANCE
+    COMMON_CHECKPOINT_EVICTION_VARIANCE,
+    COMMON_CHECKPOINT_EVICTION_LCP
 };
 
 common_webui common_webui_from_name(const std::string& format);
@@ -763,6 +764,7 @@ void fp8_auto_warning(const llama_model * model, llama_fp8_precision precision);
 
 struct llama_model_params   common_model_params_to_llama  (const gpt_params & params);
 struct llama_context_params common_context_params_to_llama(const gpt_params & params);
+bool common_oom_recovery_enabled(const gpt_params & params);
 void common_check_v_cache_types(const llama_context_params & cparams);
 
 struct llama_model * llama_load_model_from_url(const char * model_url, const char * path_model, const char * hf_token, const struct llama_model_params & params);

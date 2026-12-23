@@ -4423,6 +4423,46 @@ static void ggml_vec_cpy_softcap_f32(const int n, const float * x, float * y, fl
     }
 }
 
+static void ggml_vec_softcap_relu_f32(const int n, const float * x, float * y, float s_before, float s_after) {
+    int i = 0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    __m512 vs_before = _mm512_set1_ps(2.f*s_before);
+    __m512 vs_after  = _mm512_set1_ps(s_after);
+    __m512 vs_zero   = _mm512_setzero_ps();
+    for (; i + 15 < n; i += 16) {
+        __m512 sc = ggml_v_softcap(_mm512_loadu_ps(x + i), vs_before, vs_after);
+        __m512 sc_relu = _mm512_max_ps(sc, vs_zero);
+        _mm512_storeu_ps(y + i, _mm512_mul_ps(sc_relu, sc_relu));
+    }
+#elif defined(__AVX2__) && defined(__FMA__)
+    __m256 vs_zero   = _mm256_setzero_ps();
+    for (; i + 7 < n; i += 8) {
+        __m256 sc = ggml_v_softcap(_mm256_loadu_ps(x + i), s_before, s_after);
+        __m256 sc_relu = _mm256_max_ps(sc, vs_zero);
+        _mm256_storeu_ps(y + i, _mm256_mul_ps(sc_relu, sc_relu));
+    }
+#elif defined(__SSE2__)
+    for (; i + 3 < n; i += 4) {
+        __m128 sc = ggml_v_softcap(_mm256_loadu_ps(x + i), s_before, s_after);
+        __m128 sc_relu = _mm128_max_ps(sc, vs_zero);
+        _mm128_storeu_ps(y + i, _mm128_mul_ps(sc_relu, sc_relu));
+    }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    float32x4_t vs_before = vdupq_n_f32(s_before);
+    float32x4_t vs_after  = vdupq_n_f32(s_after);
+    float32x4_t vs_zero   = vdupq_n_f32(0.0f);
+    for (; i + 3 < n; i += 4) {
+        float32x4_t sc = ggml_v_softcap(vld1q_f32(x + i), vs_before, vs_after);
+        float32x4_t sc_relu = vmaxq_f32(vs_zero, sc);
+        vst1q_f32(y + i, vmulq_f32(sc_relu, sc_relu));
+    }
+#endif
+    for (; i < n; ++i) {
+        float sc = s_after*tanhf(x[i]*s_before);
+        y[i] = sc > 0 ? sc*sc : 0.0f;
+    }
+}
+
 static void ggml_vec_softcap_f32(const int n, float * x, float s_before, float s_after) {
     int i = 0;
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
@@ -4957,9 +4997,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "INKLING2_MIX",
     "INKLING2_CONV",
     "ADD_EXACT_COLS",
+    "DELTA_PRODUCT",
 };
 
-static_assert(GGML_OP_COUNT == 117, "GGML_OP_COUNT != 117");
+static_assert(GGML_OP_COUNT == 118, "GGML_OP_COUNT != 118");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -5092,10 +5133,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "inkling2_mix(x,y)",
     "inkling2_conv(s,x,c)",
     "r+v*x[c]",
+    "delta_product",
 
 };
 
-static_assert(GGML_OP_COUNT == 117, "GGML_OP_COUNT != 117");
+static_assert(GGML_OP_COUNT == 118, "GGML_OP_COUNT != 118");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5134,21 +5176,18 @@ static_assert(sizeof(struct ggml_tensor)%GGML_MEM_ALIGN == 0, "ggml_tensor size 
 //
 
 #define GGML_NUMA_MAX_NODES 8
-#define GGML_NUMA_MAX_CPUS 512
-
-struct ggml_numa_node {
-    uint32_t cpus[GGML_NUMA_MAX_CPUS]; // hardware threads on this node
-    uint32_t n_cpus;
-};
 
 struct ggml_numa_nodes {
     enum ggml_numa_strategy numa_strategy;
-    struct ggml_numa_node nodes[GGML_NUMA_MAX_NODES];
     uint32_t n_nodes;
     uint32_t total_cpus; // hardware threads on system
     uint32_t current_node; // node on which main process is executing
 #if defined(__gnu_linux__)
-    cpu_set_t cpuset; // cpuset from numactl
+    cpu_set_t cpuset; // affinity inherited at NUMA initialization
+    cpu_set_t allowed[GGML_NUMA_MAX_NODES];
+    uint32_t allowed_nodes[GGML_NUMA_MAX_NODES];
+    uint32_t n_allowed_nodes;
+    bool omp_bound;
 #else
     uint32_t cpuset; // no NUMA support outside of Linux at this time. Use a portable datatype
 #endif
@@ -5238,10 +5277,12 @@ inline static void ggml_critical_section_end(void) {
 #if defined(__gnu_linux__)
 static cpu_set_t ggml_get_numa_affinity(void) {
     cpu_set_t cpuset;
-    pthread_t thread;
-    thread = pthread_self();
     CPU_ZERO(&cpuset);
-    pthread_getaffinity_np(thread, sizeof(cpu_set_t), &cpuset);
+    const int rv = pthread_getaffinity_np(pthread_self(), sizeof(cpuset), &cpuset);
+    if (rv) {
+        GGML_PRINT("warning: cannot determine NUMA CPU affinity: %s\n", strerror(rv));
+        CPU_ZERO(&cpuset);
+    }
     return cpuset;
 }
 #else
@@ -5278,6 +5319,13 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
     GGML_PRINT_DEBUG("numa strategy %u\n",g_state.numa.numa_strategy);
 
     g_state.numa.cpuset = ggml_get_numa_affinity();
+    if (!CPU_COUNT(&g_state.numa.cpuset)) {
+        return;
+    }
+#if defined(GGML_USE_OPENMP) && _OPENMP >= 201511
+    // A bound OpenMP primary thread may see only its own place.
+    g_state.numa.omp_bound = omp_get_proc_bind() != omp_proc_bind_false && omp_get_num_places() > 1;
+#endif
 
     // enumerate nodes
     while (g_state.numa.n_nodes < GGML_NUMA_MAX_NODES) {
@@ -5310,7 +5358,8 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
     getcpu_ret = syscall(SYS_getcpu, &current_cpu, &g_state.numa.current_node);
 #endif
 
-    if (g_state.numa.n_nodes < 1 || g_state.numa.total_cpus < 1 || getcpu_ret != 0) {
+    if (g_state.numa.n_nodes < 1 || g_state.numa.total_cpus < 1 || getcpu_ret != 0 ||
+            g_state.numa.current_node >= g_state.numa.n_nodes) {
         g_state.numa.n_nodes = 0;
         return;
     }
@@ -5318,19 +5367,24 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
     GGML_PRINT_DEBUG("found our process on numa node %u, CPU %u\n", g_state.numa.current_node, current_cpu);
 
     for (uint32_t n = 0; n < g_state.numa.n_nodes; ++n) {
-        struct ggml_numa_node * node = &g_state.numa.nodes[n];
+        cpu_set_t * allowed = &g_state.numa.allowed[n];
         GGML_PRINT_DEBUG("CPUs on node %u:", n);
-        node->n_cpus = 0;
+        CPU_ZERO(allowed);
         for (uint32_t c = 0; c < g_state.numa.total_cpus; ++c) {
             rv = snprintf(path, sizeof(path), "/sys/devices/system/node/node%u/cpu%u", n, c);
             GGML_ASSERT(rv > 0 && (unsigned)rv < sizeof(path));
-            if (stat(path, &st) == 0) {
-                node->cpus[node->n_cpus++] = c;
+            if (CPU_ISSET(c, &g_state.numa.cpuset) && stat(path, &st) == 0) {
+                CPU_SET(c, allowed);
                 GGML_PRINT_DEBUG(" %u", c);
             }
         }
         GGML_PRINT_DEBUG("\n");
+        if (CPU_COUNT(allowed)) {
+            g_state.numa.allowed_nodes[g_state.numa.n_allowed_nodes++] = n;
+        }
     }
+
+    ggml_numa_shard_init_placement(g_state.numa.allowed, g_state.numa.omp_bound);
 
     if (ggml_is_numa()) {
         FILE *fptr = fopen("/proc/sys/kernel/numa_balancing", "r");
@@ -11135,6 +11189,30 @@ struct ggml_tensor * ggml_delta_net(
     return result;
 }
 
+struct ggml_tensor * ggml_delta_product(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * state,
+        struct ggml_tensor  * saved_steps) {
+    const int64_t output_size = v->ne[0]*q->ne[2]*q->ne[1]*q->ne[3];
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, output_size + ggml_nelements(state));
+
+    result->op     = GGML_OP_DELTA_PRODUCT;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = v;
+    result->src[3] = g;
+    result->src[4] = beta;
+    result->src[5] = state;
+    result->src[6] = saved_steps;
+
+    return result;
+}
+
 struct ggml_tensor * ggml_indexer_topk(
             struct ggml_context * ctx,
             struct ggml_tensor  * k,
@@ -11186,8 +11264,21 @@ struct ggml_tensor * ggml_indexer_topk(
     result->src[3] = mask;
     result->src[4] = blk_idx;
     result->src[5] = top_k_out;
+    result->src[6] = NULL;
+    result->src[7] = NULL;
+    result->op_params[3] = 0;
 
     return result;
+}
+
+void ggml_indexer_topk_set_block_keep(
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * blk_ids,
+            int                   block_size) {
+    GGML_ASSERT(a->op == GGML_OP_INDEXER_TOPK);
+    GGML_ASSERT(blk_ids == NULL || (blk_ids->type == GGML_TYPE_I32 && block_size > 0));
+    a->src[7] = blk_ids;
+    a->op_params[3] = block_size;
 }
 
 
@@ -15629,6 +15720,7 @@ static void ggml_compute_forward_mul_f32(
     const struct ggml_tensor * src1 = dst->src[1];
 
     GGML_ASSERT(ggml_can_repeat(src1, src0) && ggml_are_same_shape(src0, dst));
+    GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_BF16);
 
     const int ith = params->ith;
     const int nth = params->nth;
@@ -15659,6 +15751,47 @@ static void ggml_compute_forward_mul_f32(
 
     GGML_ASSERT( nb0 == sizeof(float));
     GGML_ASSERT(nb00 == sizeof(float));
+
+    if (src1->type != GGML_TYPE_F32) {
+        GGML_ASSERT(nb10 == ggml_type_size(src1->type));
+        for (int64_t ir = ith; ir < nr; ir += nth) {
+            const int64_t i03 = ir/(ne02*ne01);
+            const int64_t i02 = (ir - i03*ne02*ne01)/ne01;
+            const int64_t i01 = (ir - i03*ne02*ne01 - i02*ne01);
+
+            const int64_t i13 = i03 % ne13;
+            const int64_t i12 = i02 % ne12;
+            const int64_t i11 = i01 % ne11;
+            const int64_t nr0 = ne00 / ne10;
+
+            float * dst_ptr  = (float *) ((char *) dst->data  + i03*nb3  + i02*nb2  + i01*nb1 );
+            float * src0_ptr = (float *) ((char *) src0->data + i03*nb03 + i02*nb02 + i01*nb01);
+            char  * src1_ptr = (char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11;
+
+            if (ne10 == 1) {
+                float c = src1->type == GGML_TYPE_F16 ? GGML_FP16_TO_FP32(*(const ggml_half *)src1_ptr) : GGML_BF16_TO_FP32(*(const ggml_bf16_t *)src1_ptr);
+                for (int i = 0; i < (int)ne00; ++i) dst_ptr[i] = c * src0_ptr[i];
+            } else {
+                for (int r = 0; r < nr0; ++r) {
+                    if (src1->type == GGML_TYPE_F16) {
+                        const ggml_half * src1_f16 = (const ggml_half *)src1_ptr;
+                        for (int i = 0; i < (int)ne10; ++i) {
+                            dst_ptr[i] = src0_ptr[i] * GGML_FP16_TO_FP32(src1_f16[i]);
+                        }
+                    } else {
+                        const ggml_bf16_t * src1_bf16 = (const ggml_bf16_t *)src1_ptr;
+                        for (int i = 0; i < (int)ne10; ++i) {
+                            dst_ptr[i] = src0_ptr[i] * GGML_BF16_TO_FP32(src1_bf16[i]);
+                        }
+                    }
+                    src0_ptr += ne10;
+                    dst_ptr  += ne10;
+                }
+            }
+        }
+
+        return;
+    }
 
     if (nb10 == sizeof(float)) {
         for (int64_t ir = ith; ir < nr; ir += nth) {
@@ -15727,7 +15860,7 @@ static void ggml_compute_forward_mul(
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
 
-    GGML_ASSERT(src1->type == GGML_TYPE_F32 && "only f32 src1 supported for now");
+    GGML_ASSERT((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_BF16) && "only float src1 supported for now");
 
     switch (src0->type) {
         case GGML_TYPE_F32:
@@ -16019,19 +16152,21 @@ static void ggml_compute_forward_sqr_f32(
 
     const struct ggml_tensor * src0 = dst->src[0];
 
-    if (params->ith != 0) {
-        return;
-    }
-
     assert(ggml_are_same_shape(src0, dst));
 
     const int n     = ggml_nrows(src0);
     const int nc    = src0->ne[0];
 
+    int ith = params->ith;
+    int nth = params->nth;
+    int npt = (n + nth - 1)/nth;
+    int first = ith*npt;
+    int last  = MIN(first + npt, n);
+
     assert( dst->nb[0] == sizeof(float));
     assert(src0->nb[0] == sizeof(float));
 
-    for (int i = 0; i < n; i++) {
+    for (int i = first; i < last; i++) {
         ggml_vec_sqr_f32(nc,
                 (float *) ((char *) dst->data  + i*( dst->nb[1])),
                 (float *) ((char *) src0->data + i*(src0->nb[1])));
@@ -17497,10 +17632,6 @@ static void ggml_compute_forward_relu_f32(
 
     const struct ggml_tensor * src0 = dst->src[0];
 
-    if (params->ith != 0) {
-        return;
-    }
-
     GGML_ASSERT(ggml_is_contiguous_1(src0));
     GGML_ASSERT(ggml_is_contiguous_1(dst));
     GGML_ASSERT(ggml_are_same_shape(src0, dst));
@@ -17508,7 +17639,14 @@ static void ggml_compute_forward_relu_f32(
     const int n  = ggml_nrows(src0);
     const int nc = src0->ne[0];
 
-    for (int i = 0; i < n; i++) {
+    int ith = params->ith;
+    int nth = params->nth;
+    int npt = (n + nth - 1)/nth;
+
+    int first = ith*npt;
+    int last  = MIN(first + npt, n);
+
+    for (int i = first; i < last; i++) {
         ggml_vec_relu_f32(nc,
                 (float *) ((char *) dst->data  + i*( dst->nb[1])),
                 (float *) ((char *) src0->data + i*(src0->nb[1])));
@@ -20968,6 +21106,45 @@ static void ggml_compute_forward_softcap(
             {
                 GGML_ASSERT(false);
             }
+    }
+}
+
+static void ggml_compute_forward_softcap_relu_f32(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src  = src0->src[0];
+
+    GGML_ASSERT(dst->src[0] == dst->src[1]);
+    GGML_ASSERT(ggml_is_contiguous(src));
+    GGML_ASSERT(ggml_is_contiguous(dst));
+    GGML_ASSERT(ggml_are_same_shape(src, dst));
+    GGML_ASSERT(src->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->op == GGML_OP_FUSED_MUL_UNARY);
+    GGML_ASSERT(src0->op == GGML_OP_SOFTCAP);
+    GGML_ASSERT((enum ggml_unary_op)dst->op_params[0] == GGML_UNARY_OP_RELU);
+
+    // scale factor
+    float val[2];
+    memcpy(val, src0->op_params, sizeof(val));
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int k_block_size = 1024;
+    int64_t nelem = ggml_nelements(dst);
+    int64_t nblocks = (nelem + k_block_size - 1)/k_block_size;
+    int64_t ib_first = nblocks*ith/nth;
+    int64_t ib_last  = nblocks*(ith + 1)/nth;
+
+    for (int64_t ib = ib_first; ib < ib_last; ++ib) {
+        int64_t first = ib*k_block_size;
+        int64_t last  = MIN(nelem, first + k_block_size);
+        const float * x = (const float *)src->data + first;
+        float * y = (float *)dst->data + first;
+        ggml_vec_softcap_relu_f32(last - first, x, y, val[0], val[1]);
     }
 }
 
@@ -26717,6 +26894,219 @@ static void ggml_compute_forward_delta_net(
     }
 }
 
+static inline const float * ggml_delta_product_row(const struct ggml_tensor * x, int t, int h, int b) {
+    return (const float *) ((const char *) x->data + t*x->nb[1] + h*x->nb[2] + b*x->nb[3]);
+}
+
+static void ggml_compute_forward_delta_product(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+    const struct ggml_tensor * q     = dst->src[0];
+    const struct ggml_tensor * k     = dst->src[1];
+    const struct ggml_tensor * v     = dst->src[2];
+    const struct ggml_tensor * g     = dst->src[3];
+    const struct ggml_tensor * beta  = dst->src[4];
+    const struct ggml_tensor * state = dst->src[5];
+    float * saved_steps = dst->src[6] ? (float *) dst->src[6]->data : NULL;
+
+    const int S_k      = q->ne[0];
+    const int n_tokens = q->ne[1];
+    const int n_heads  = q->ne[2];
+    const int n_seqs   = q->ne[3];
+    const int S_v      = v->ne[0];
+    const int n_upd    = beta->ne[1];
+    const float scale = 1.0f / sqrtf((float) S_k);
+    const int head_size = S_k*S_v;
+    const size_t state_size = ggml_nelements(state);
+    float * output = (float *) dst->data;
+    float * final_state = output + (dst->ne[0] - state_size);
+
+    const int total_heads = n_heads*n_seqs;
+    const int per_thread = (total_heads + params->nth - 1) / params->nth;
+    const int first = params->ith*per_thread;
+    const int last = MIN(first + per_thread, total_heads);
+
+#if defined __AVX512F__
+    if (S_v == 64) {
+        __m512 vy[4], vr[4];
+        for (int i = first; i < last; ++i) {
+            const int b = i / n_heads;
+            const int h = i % n_heads;
+            const size_t offset = (size_t) i*head_size;
+            float * s = final_state + offset;
+            const float * src = (const float *) state->data + offset;
+            const float mask = dst->src[7] ? ((const float *) dst->src[7]->data)[b] : 1.0f;
+
+            for (int t = 0; t < n_tokens; ++t) {
+                float * y_out = output + (((size_t) b*n_tokens + t)*n_heads + h)*S_v;
+                const float decay = expf(ggml_get_f32_nd(g, t, 0, h, b));
+                const float * kt = ggml_delta_product_row(k, t, h, b);
+                const __m512 mul = _mm512_set1_ps(t == 0 && dst->src[7] ? mask*decay : decay);
+                for (int l = 0; l < 4; ++l) vy[l] = _mm512_setzero_ps();
+                for (int col = 0; col < S_k; ++col) {
+                    float * sc = s + (size_t) col*S_v;
+                    const float * in = src + (size_t) col*S_v;
+                    const __m512 vkt = _mm512_set1_ps(kt[col]);
+                    for (int l = 0; l < 4; ++l) {
+                        const __m512 vs = _mm512_mul_ps(mul, _mm512_loadu_ps(in + 16*l));
+                        _mm512_storeu_ps(sc + 16*l, vs);
+                        vy[l] = _mm512_fmadd_ps(vkt, vs, vy[l]);
+                    }
+                }
+                src = s;
+
+                for (int j = 0; j < n_upd; ++j) {
+                    const int hj = j*n_heads + h;
+                    const float * vt = ggml_delta_product_row(v, t, hj, b);
+                    const float gate = 1.0f / (1.0f + expf(-ggml_get_f32_nd(beta, h, j, t, b)));
+                    const float * next = j + 1 < n_upd ? ggml_delta_product_row(k, t, hj + n_heads, b)
+                                                      : ggml_delta_product_row(q, t, h, b);
+                    const __m512 vg = _mm512_set1_ps(gate);
+                    for (int l = 0; l < 4; ++l) vr[l] = _mm512_mul_ps(vg, _mm512_sub_ps(_mm512_loadu_ps(vt + 16*l), vy[l]));
+                    for (int l = 0; l < 4; ++l) vy[l] = _mm512_setzero_ps();
+                    for (int col = 0; col < S_k; ++col) {
+                        const __m512 vkt = _mm512_set1_ps(kt[col]);
+                        const __m512 vne = _mm512_set1_ps(next[col]);
+                        float * sc = s + (size_t) col*S_v;
+                        for (int l = 0; l < 4; ++l) {
+                            const __m512 vs = _mm512_fmadd_ps(vkt, vr[l], _mm512_loadu_ps(sc + 16*l));
+                            _mm512_storeu_ps(sc + 16*l, vs);
+                            vy[l] = _mm512_fmadd_ps(vs, vne, vy[l]);
+                        }
+                    }
+                    kt = next;
+                }
+                const __m512 vscale = _mm512_set1_ps(scale);
+                for (int l = 0; l < 4; ++l) _mm512_storeu_ps(y_out + 16*l, _mm512_mul_ps(vscale, vy[l]));
+
+                if (saved_steps && t + 1 < n_tokens) {
+                    memcpy(saved_steps + t*state_size + offset, s, head_size*sizeof(float));
+                }
+            }
+        }
+        return;
+    }
+#elif defined __AVX2__
+    if (S_v == 64) {
+        __m256 vy[8], vr[8];
+        for (int i = first; i < last; ++i) {
+            const int b = i / n_heads;
+            const int h = i % n_heads;
+            const size_t offset = (size_t) i*head_size;
+            float * s = final_state + offset;
+            const float * src = (const float *) state->data + offset;
+            const float mask = dst->src[7] ? ((const float *) dst->src[7]->data)[b] : 1.0f;
+
+            for (int t = 0; t < n_tokens; ++t) {
+                float * y_out = output + (((size_t) b*n_tokens + t)*n_heads + h)*S_v;
+                const float decay = expf(ggml_get_f32_nd(g, t, 0, h, b));
+                const float * kt = ggml_delta_product_row(k, t, h, b);
+                __m256 mul = _mm256_set1_ps(t == 0 && dst->src[7] ? mask*decay : decay);
+                for (int l = 0; l < 8; ++l) vy[l] = _mm256_setzero_ps();
+                for (int col = 0; col < S_k; ++col) {
+                    float * sc = s + (size_t) col*S_v;
+                    const float * in = src + (size_t) col*S_v;
+                    __m256 vkt = _mm256_set1_ps(kt[col]);
+                    for (int l = 0; l < 8; ++l) {
+                        __m256 vs = _mm256_loadu_ps(in + 8*l);
+                        vs = _mm256_mul_ps(mul, vs);
+                        _mm256_storeu_ps(sc + 8*l, vs);
+                        vy[l] = _mm256_fmadd_ps(vkt, vs, vy[l]);
+                    }
+                }
+                src = s;
+
+                for (int j = 0; j < n_upd; ++j) {
+                    const int hj = j*n_heads + h;
+                    const float * vt = ggml_delta_product_row(v, t, hj, b);
+                    const float gate = 1.0f / (1.0f + expf(-ggml_get_f32_nd(beta, h, j, t, b)));
+                    const float * next = j + 1 < n_upd ? ggml_delta_product_row(k, t, hj + n_heads, b)
+                        : ggml_delta_product_row(q, t, h, b);
+                    __m256 vg = _mm256_set1_ps(gate);
+                    for (int l = 0; l < 8; ++l) vr[l] = _mm256_mul_ps(vg, _mm256_sub_ps(_mm256_loadu_ps(vt + 8*l), vy[l]));
+                    for (int l = 0; l < 8; ++l) vy[l] = _mm256_setzero_ps();
+                    for (int col = 0; col < S_k; ++col) {
+                        __m256 vkt = _mm256_set1_ps(kt[col]);
+                        __m256 vne = _mm256_set1_ps(next[col]);
+                        float * sc = s + (size_t) col*S_v;
+                        for (int l = 0; l < 8; ++l) {
+                            __m256 vs = _mm256_loadu_ps(sc + 8*l);
+                            vs = _mm256_fmadd_ps(vkt, vr[l], vs);
+                            _mm256_storeu_ps(sc + 8*l, vs);
+                            vy[l] = _mm256_fmadd_ps(vs,vne, vy[l]);
+                        }
+                    }
+                    kt = next;
+                }
+                __m256 vs = _mm256_set1_ps(scale);
+                for (int l = 0; l < 8; ++l) _mm256_storeu_ps(y_out + 8*l, _mm256_mul_ps(vs, vy[l]));
+
+                if (saved_steps && t + 1 < n_tokens) {
+                    memcpy(saved_steps + t*state_size + offset, s, head_size*sizeof(float));
+                }
+            }
+        }
+        return;
+    }
+#endif
+
+    for (int i = first; i < last; ++i) {
+        const int b = i / n_heads;
+        const int h = i % n_heads;
+        const size_t offset = (size_t) i*head_size;
+        float * s = final_state + offset;
+        const float * src = (const float *) state->data + offset;
+        const float mask = dst->src[7] ? ((const float *) dst->src[7]->data)[b] : 1.0f;
+        float * residual = (float *) params->wdata + params->ith*S_v;
+
+        for (int t = 0; t < n_tokens; ++t) {
+            float * y = output + (((size_t) b*n_tokens + t)*n_heads + h)*S_v;
+            const float decay = expf(ggml_get_f32_nd(g, t, 0, h, b));
+            const float * kt = ggml_delta_product_row(k, t, h, b);
+            ggml_vec_set_f32(S_v, y, 0.0f);
+            for (int col = 0; col < S_k; ++col) {
+                float * sc = s + (size_t) col*S_v;
+                const float * in = src + (size_t) col*S_v;
+                if (t == 0 && dst->src[7]) {
+                    for (int row = 0; row < S_v; ++row) {
+                        sc[row] = in[row]*mask;
+                    }
+                    ggml_vec_scale_f32(S_v, sc, decay);
+                } else {
+                    for (int row = 0; row < S_v; ++row) {
+                        sc[row] = in[row]*decay;
+                    }
+                }
+                ggml_vec_mad_f32(S_v, y, sc, kt[col]);
+            }
+            src = s;
+
+            for (int j = 0; j < n_upd; ++j) {
+                const int hj = j*n_heads + h;
+                const float * vt = ggml_delta_product_row(v, t, hj, b);
+                const float gate = 1.0f / (1.0f + expf(-ggml_get_f32_nd(beta, h, j, t, b)));
+                const float * next = j + 1 < n_upd ? ggml_delta_product_row(k, t, hj + n_heads, b)
+                                                  : ggml_delta_product_row(q, t, h, b);
+                for (int row = 0; row < S_v; ++row) {
+                    residual[row] = gate*(vt[row] - y[row]);
+                }
+                ggml_vec_set_f32(S_v, y, 0.0f);
+                for (int col = 0; col < S_k; ++col) {
+                    float * sc = s + (size_t) col*S_v;
+                    ggml_vec_mad_f32(S_v, sc, residual, kt[col]);
+                    ggml_vec_mad_f32(S_v, y, sc, next[col]);
+                }
+                kt = next;
+            }
+            ggml_vec_scale_f32(S_v, y, scale);
+
+            if (saved_steps && t + 1 < n_tokens) {
+                memcpy(saved_steps + t*state_size + offset, s, head_size*sizeof(float));
+            }
+        }
+    }
+}
+
 // inspired by ggml_cuda_try_gdn_cache_fusion in https://github.com/ggml-org/llama.cpp/pull/23940
 // the pattern this matches is built by delta_net::build_qkv() in src/llama-delta-net.cpp
 // - the scan stops at the first real node, so a copy further down is missed
@@ -29256,7 +29646,15 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             } break;
         case GGML_OP_SOFTCAP:
             {
-                ggml_compute_forward_softcap(params, tensor);
+                if (fusion && i + 1 < cgraph->n_nodes &&
+                    cgraph->nodes[i+1]->op == GGML_OP_FUSED_MUL_UNARY &&
+                    cgraph->nodes[i+1]->src[0] == tensor &&
+                    cgraph->nodes[i+1]->src[1] == tensor) {
+                    ggml_compute_forward_softcap_relu_f32(params, cgraph->nodes[i+1]);
+                    ++i;
+                } else {
+                    ggml_compute_forward_softcap(params, tensor);
+                }
             } break;
         case GGML_OP_SOFT_CAP_MAX:
             {
@@ -29491,6 +29889,10 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
                 } else {
                     ggml_compute_forward_delta_net(params, tensor);
                 }
+            } break;
+        case GGML_OP_DELTA_PRODUCT:
+            {
+                ggml_compute_forward_delta_product(params, tensor);
             } break;
         case GGML_OP_SINKHORN:
             {
@@ -30625,6 +31027,7 @@ static void ggml_compute_backward(struct ggml_context * ctx, struct ggml_tensor 
         case GGML_OP_FILL:
         case GGML_OP_SOLVE_TRI:
         case GGML_OP_DELTA_NET:
+        case GGML_OP_DELTA_PRODUCT:
         case GGML_OP_INDEXER_TOPK:
         case GGML_OP_MASK_TOPK:
         case GGML_OP_SINKHORN:
@@ -31195,92 +31598,14 @@ typedef int ggml_lock_t;
 
 // Android's libc implementation "bionic" does not support setting affinity
 #if defined(__gnu_linux__)
-static void set_numa_thread_affinity(int thread_n, int n_threads) {
-    if (!ggml_is_numa()) {
-        return;
-    }
-
-    int node_num;
-    int rv;
-    size_t setsize = CPU_ALLOC_SIZE(g_state.numa.total_cpus);
-
-    switch(g_state.numa.numa_strategy) {
-        case GGML_NUMA_STRATEGY_DISTRIBUTE:
-            // run thread on node_num thread_n / (threads per node)
-            node_num = thread_n % g_state.numa.n_nodes;
-            break;
-        case GGML_NUMA_STRATEGY_ISOLATE:
-            // run thread on current_node
-            node_num = g_state.numa.current_node;
-            break;
-        case GGML_NUMA_STRATEGY_SHARD:
-            // block split, as ggml_numa_node_for_thread() for data access
-            node_num = ggml_numa_node_for_thread(thread_n, n_threads);
-            break;
-        case GGML_NUMA_STRATEGY_NUMACTL:
-            // use the cpuset that numactl gave us
-            rv = pthread_setaffinity_np(pthread_self(), setsize, &g_state.numa.cpuset);
-            if (rv) {
-                fprintf(stderr, "warning: pthread_setaffinity_np() failed: %s\n",strerror(rv));
-            }
-            return;
-        default:
-            return;
-    }
-
-    struct ggml_numa_node * node = &g_state.numa.nodes[node_num];
-
-    cpu_set_t * cpus = CPU_ALLOC(g_state.numa.total_cpus);
-    CPU_ZERO_S(setsize, cpus);
-    for (size_t i = 0; i < node->n_cpus; ++i) {
-        CPU_SET_S(node->cpus[i], setsize, cpus);
-    }
-
-    rv = pthread_setaffinity_np(pthread_self(), setsize, cpus);
-    if (rv) {
-            fprintf(stderr, "warning: pthread_setaffinity_np() failed: %s\n", strerror(rv));
-    }
-
-    CPU_FREE(cpus);
-}
-
-static void clear_numa_thread_affinity(void) {
-    if (!ggml_is_numa()) {
-        return;
-    }
-
-    size_t setsize = CPU_ALLOC_SIZE(g_state.numa.total_cpus);
-
-    cpu_set_t * cpus = CPU_ALLOC(g_state.numa.total_cpus);
-    CPU_ZERO_S(setsize, cpus);
-    for (unsigned i = 0; i < g_state.numa.total_cpus; ++i) {
-        CPU_SET_S(i, setsize, cpus);
-    }
-
-    int rv = pthread_setaffinity_np(pthread_self(), setsize, cpus);
+static void set_cpu_mask(const cpu_set_t * mask) {
+    const int rv = pthread_setaffinity_np(pthread_self(), sizeof(*mask), mask);
     if (rv) {
         fprintf(stderr, "warning: pthread_setaffinity_np() failed: %s\n", strerror(rv));
     }
-
-    CPU_FREE(cpus);
 }
 
-// pin worker `thread_n` to its assigned logical CPU (no-op without affinity)
-static void set_cpu_thread_affinity(const struct ggml_cplan * cplan, int thread_n) {
-    if (cplan == NULL || cplan->cpu_affinity == NULL || cplan->n_cpu_affinity <= 0) {
-        return;
-    }
-
-    if (thread_n == 0 && cplan->n_threads > cplan->n_cpu_affinity) {
-        static bool warned = false;
-        if (!warned) {
-            warned = true;
-            fprintf(stderr, "warning: n_threads (%d) exceeds the %d CPUs in the affinity list, threads are stacked\n",
-                    cplan->n_threads, cplan->n_cpu_affinity);
-        }
-    }
-
-    const int cpu = cplan->cpu_affinity[thread_n % cplan->n_cpu_affinity];
+static void pin_cpu(int cpu) {
     if (cpu < 0 || cpu >= CPU_SETSIZE) {
         return;
     }
@@ -31288,18 +31613,66 @@ static void set_cpu_thread_affinity(const struct ggml_cplan * cplan, int thread_
     cpu_set_t mask;
     CPU_ZERO(&mask);
     CPU_SET(cpu, &mask);
+    set_cpu_mask(&mask);
+}
 
-    const int rv = pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask);
-    if (rv) {
-        fprintf(stderr, "warning: pthread_setaffinity_np() failed: %s\n", strerror(rv));
+static void set_numa_thread_affinity(int thread_n, int n_threads) {
+    if (!ggml_is_numa() || g_state.numa.omp_bound || !g_state.numa.n_allowed_nodes) {
+        return;
     }
+
+    int node_num;
+    switch(g_state.numa.numa_strategy) {
+        case GGML_NUMA_STRATEGY_DISTRIBUTE:
+            node_num = g_state.numa.allowed_nodes[thread_n % g_state.numa.n_allowed_nodes];
+            break;
+        case GGML_NUMA_STRATEGY_ISOLATE:
+            // run thread on current_node
+            node_num = g_state.numa.current_node;
+            break;
+        case GGML_NUMA_STRATEGY_SHARD: {
+            node_num = ggml_numa_node_for_thread(thread_n, n_threads);
+            const int cpu = ggml_numa_shard_cpu(node_num, thread_n, n_threads);
+            if (cpu >= 0) {
+                pin_cpu(cpu);
+                return;
+            }
+            break;
+        }
+        case GGML_NUMA_STRATEGY_NUMACTL:
+            set_cpu_mask(&g_state.numa.cpuset);
+            return;
+        default:
+            return;
+    }
+
+    set_cpu_mask(&g_state.numa.allowed[node_num]);
+}
+
+// An explicit CPU list takes precedence over NUMA placement.
+static bool set_cpu_thread_affinity(const struct ggml_cplan * cplan, int thread_n) {
+    if (cplan == NULL || cplan->cpu_affinity == NULL || cplan->n_cpu_affinity <= 0) {
+        return false;
+    }
+
+    if (thread_n == 0 && cplan->n_threads > cplan->n_cpu_affinity) {
+        static atomic_flag warned = ATOMIC_FLAG_INIT;
+        if (!atomic_flag_test_and_set_explicit(&warned, memory_order_relaxed)) {
+            fprintf(stderr, "warning: n_threads (%d) exceeds the %d CPUs in the affinity list, threads are stacked\n",
+                    cplan->n_threads, cplan->n_cpu_affinity);
+        }
+    }
+
+    pin_cpu(cplan->cpu_affinity[thread_n % cplan->n_cpu_affinity]);
+    return true;
 }
 #else
 // TODO: Windows etc.
 // (the linux implementation may also work on BSD, someone should test)
 static void set_numa_thread_affinity(int thread_n, int n_threads) { UNUSED(thread_n); UNUSED(n_threads); }
-static void clear_numa_thread_affinity(void) {}
-static void set_cpu_thread_affinity(const struct ggml_cplan * cplan, int thread_n) { UNUSED(cplan); UNUSED(thread_n); }
+static bool set_cpu_thread_affinity(const struct ggml_cplan * cplan, int thread_n) {
+    UNUSED(cplan); UNUSED(thread_n); return false;
+}
 #endif
 
 static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
@@ -31327,11 +31700,11 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_HADAMARD:
         case GGML_OP_REPEAT:
         case GGML_OP_SUB:
+        case GGML_OP_SQRT:
             {
                 n_tasks = n_threads;
             } break;
         case GGML_OP_SQR:
-        case GGML_OP_SQRT:
         case GGML_OP_LOG:
         case GGML_OP_SUM:
         case GGML_OP_MEAN:
@@ -31347,7 +31720,6 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 case GGML_UNARY_OP_SGN:
                 case GGML_UNARY_OP_STEP:
                 case GGML_UNARY_OP_ELU:
-                case GGML_UNARY_OP_RELU:
                 case GGML_UNARY_OP_HARDSWISH:
                 case GGML_UNARY_OP_HARDSIGMOID:
                     {
@@ -31365,6 +31737,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 case GGML_UNARY_OP_SQRT_SOFTPLUS:
                 case GGML_UNARY_OP_SWIGLU:
                 case GGML_UNARY_OP_SWIGLU_OAI:
+                case GGML_UNARY_OP_RELU:
                     {
                         n_tasks = n_threads;
                     } break;
@@ -31417,6 +31790,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_OUT_PROD:
         case GGML_OP_SOLVE_TRI:
         case GGML_OP_DELTA_NET:
+        case GGML_OP_DELTA_PRODUCT:
         case GGML_OP_INDEXER_TOPK:
         case GGML_OP_MASK_TOPK:
         case GGML_OP_SINKHORN:
@@ -31729,6 +32103,10 @@ struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threa
                         cur = (tap_size + CACHE_LINE_SIZE) * n_tasks;
                     }
                 } break;
+            case GGML_OP_DELTA_PRODUCT:
+                {
+                    cur = sizeof(float)*node->src[2]->ne[0]*n_tasks;
+                } break;
             case GGML_OP_FLASH_ATTN_EXT:
                 {
                     const int64_t Dk = node->src[0]->ne[0];
@@ -31818,8 +32196,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     const struct ggml_cgraph * cgraph = state->shared->cgraph;
     const struct ggml_cplan  * cplan  = state->shared->cplan;
 
-    set_numa_thread_affinity(state->ith, state->shared->n_threads);
-    set_cpu_thread_affinity(cplan, state->ith); // explicit affinity takes precedence over NUMA
+    if (!set_cpu_thread_affinity(cplan, state->ith)) {
+        set_numa_thread_affinity(state->ith, state->shared->n_threads);
+    }
     if (state->shared->owns_numa_barrier) {
         ggml_numa_set_thread_node(ggml_numa_node_for_thread(state->ith, state->shared->n_threads));
     }
@@ -31887,7 +32266,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     // the calling thread is worker 0 and gets pinned below; remember its affinity
     cpu_set_t saved_affinity;
     const bool restore_affinity =
-        cplan->cpu_affinity != NULL && cplan->n_cpu_affinity > 0 &&
+        (ggml_is_numa() || (cplan->cpu_affinity != NULL && cplan->n_cpu_affinity > 0)) &&
         pthread_getaffinity_np(pthread_self(), sizeof(saved_affinity), &saved_affinity) == 0;
 #endif
 
@@ -31985,12 +32364,9 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         ggml_numa_barrier_release();
     }
 
-    // don't leave affinity set on the main thread
-    clear_numa_thread_affinity();
-
 #if defined(__gnu_linux__)
     if (restore_affinity) {
-        pthread_setaffinity_np(pthread_self(), sizeof(saved_affinity), &saved_affinity);
+        set_cpu_mask(&saved_affinity);
     }
 #endif
 
@@ -32017,16 +32393,11 @@ bool ggml_parallel_host_copy(const struct ggml_host_copy_range * items, int n_it
         // when the actual team covers both nodes, else the team copies every range itself
         const bool split   = shard && nth > 1;
         const int  n_nodes = split ? ggml_numa_node_count() : 1;
-        set_numa_thread_affinity(ith, nth);
 #if defined(__gnu_linux__)
         if (g_hc_n_aff > 0) {
-            const int cpu = g_hc_aff[ith % g_hc_n_aff];
-            if (cpu >= 0 && cpu < CPU_SETSIZE && sched_getcpu() != cpu) {
-                cpu_set_t mask;
-                CPU_ZERO(&mask);
-                CPU_SET(cpu, &mask);
-                pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask);
-            }
+            pin_cpu(g_hc_aff[ith % g_hc_n_aff]);
+        } else {
+            set_numa_thread_affinity(ith, nth);
         }
 #endif
         // this thread's node and its rank among that node's threads (block split, as in compute)
@@ -32048,10 +32419,9 @@ bool ggml_parallel_host_copy(const struct ggml_host_copy_range * items, int n_it
             }
         }
     }
-    clear_numa_thread_affinity();
 #if defined(__gnu_linux__)
     if (restore_affinity) {
-        pthread_setaffinity_np(pthread_self(), sizeof(saved_affinity), &saved_affinity);
+        set_cpu_mask(&saved_affinity);
     }
 #endif
     return true;

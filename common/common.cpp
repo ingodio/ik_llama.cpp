@@ -722,6 +722,8 @@ common_checkpoint_eviction common_checkpoint_eviction_from_name(const std::strin
         return COMMON_CHECKPOINT_EVICTION_FIFO;
     } else if (format == "variance") {
         return COMMON_CHECKPOINT_EVICTION_VARIANCE;
+    } else if (format == "lcp") {
+        return COMMON_CHECKPOINT_EVICTION_LCP;
     } else {
         return COMMON_CHECKPOINT_EVICTION_AUTO;
     }
@@ -3452,7 +3454,7 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "--ctx-ckpt-live-n N, --ctx-checkpoints-live-n N",           "max checkpoints with resident data when spill is on (default: %d)",params.ctx_checkpoint_ram_live});
     options.push_back({ "*",           "-ctx-ckpt-i N, --ctx-checkpoints-interval N",  "minimum number of tokens between each context checkpoint.  (default: %d, <=0 disable)",params.ctx_checkpoints_interval});
     options.push_back({ "*",           "-ctx-ckpt-t N, --ctx-checkpoints-tolerance N", "the number of tokens before the full prompt to create the checkpoint.  (default: %d, <=0 disable)",params.ctx_checkpoints_tolerance});
-    options.push_back({ "*",           "-ctx-ckpt-e NAME, --ctx-checkpoints-eviction NAME", "Eviction strategy for checkpoint. Accepts fifo, variance and auto. Auto defaults to variance. Variance preserves coverage and maintains uniform interval.  (default: variance)" });
+    options.push_back({ "*",           "-ctx-ckpt-e NAME, --ctx-checkpoints-eviction NAME", "Eviction strategy for checkpoint. Accepts fifo, variance, lcp and auto. Auto defaults to variance. Variance preserves coverage and maintains uniform interval. lcp pins the longest common prefix root(s) and protects prompt_end checkpoints.  (default: variance)" });
     options.push_back({ "*",           "-cram, --cache-ram N",          "set the maximum cache size in MiB (default: %d, -1 - no limit, 0 - disable)",params.cache_ram_mib });
     options.push_back({ "*",           "-crs,  --cache-ram-similarity N",           "minimum fraction of a cached entry that must match the new prompt for that entry to be reusable (default: %.2f).",params.cache_ram_similarity });
     options.push_back({ "*",           "-cram-n-min N, --cache-ram-n-min N",           "minimum number of the cached tokens that triggers prompt cache (default: %d).", params.cache_ram_n_min });
@@ -4563,7 +4565,7 @@ struct llama_init_result llama_init_from_gpt_params(gpt_params & params) {
     auto cparams = common_context_params_to_llama(params);
 
     llama_context * lctx = llama_init_from_model(model, cparams);
-    if (lctx == NULL) {
+    if (lctx == NULL && common_oom_recovery_enabled(params)) {
         // Retry with smaller batch sizes so the compute buffers need less GPU memory.
         for (int attempt = 0; attempt < 4 && lctx == NULL; ++attempt) {
             if (params.n_batch <= 1 && params.n_ubatch <= 1) {
@@ -4862,6 +4864,15 @@ void common_check_v_cache_types(const llama_context_params & cparams) {
         (ggml_is_quantized(cparams.type_v_last)  && cparams.n_v_last  > 0)) {
         throw std::runtime_error("Quantized V cache cannot be used without flash attention");
     }
+}
+
+bool common_oom_recovery_enabled(const gpt_params & params) {
+#ifdef GGML_USE_CUDA
+    return ggml_backend_cuda_oom_recovery_enabled(params.cuda_params.empty() ? nullptr : params.cuda_params.c_str());
+#else
+    (void) params;
+    return false;
+#endif
 }
 
 struct llama_context_params common_context_params_to_llama(const gpt_params & params) {

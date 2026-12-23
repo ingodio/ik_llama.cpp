@@ -310,6 +310,9 @@ struct MulMat {
             case GGML_TYPE_IQ4_KS_R16: return nrc_y >= 32 ? q8_k_type : type;
             case GGML_TYPE_IQ5_KS_R16: return nrc_y >= 32 ? q8_k_type : type;
 #endif
+#ifdef __AVX512F__
+            case GGML_TYPE_BF16   : return nrc_y >= 32 ? GGML_TYPE_BF16_R16 : type;
+#endif
             case GGML_TYPE_IQ4_NT : return nrc_y >= k_min_nrc_y ? GGML_TYPE_Q8_K128_R16 : type;
             case GGML_TYPE_IQ3_NT : return nrc_y >= k_min_nrc_y ? GGML_TYPE_Q8_K128_R16 : type;
             case GGML_TYPE_IQ4_KSS: return nrc_y >= k_min_nrc_y ? q8_k_type : type;
@@ -536,7 +539,10 @@ bool iqk_convert_repack(int typeA, int n, const void * vx, size_t bx, void * vy,
             return iqk_convert_nt3_q8_k128_r16(n, vx, bx, vy, nrc_x);
         //case GGML_TYPE_F16:
         //case GGML_TYPE_F32:
-        //case GGML_TYPE_BF16:
+#ifdef __AVX512F__
+        case GGML_TYPE_BF16:
+            return iqk_convert_bf16_r16(n, vx, bx, vy, nrc_x);
+#endif
         //case GGML_TYPE_BF16_R16:
         //    return iqk_set_kernels_float(ne00, typeA, typeB, mm.funcs);
         case GGML_TYPE_Q2_K:
@@ -710,7 +716,8 @@ static bool iqk_mul_mat_aec(long Nx, long Ny, long ne00,
     const bool f8_q80 = is_f8_q80(typeA, typeB);
     if (Nx/nth < k_min_step && !f8_q80) {
         if (auto dequant_type = MulMat::is_dequant_better(ggml_type(typeA), Ny); Ny >= 64 && dequant_type != ggml_type(typeA) &&
-                Nx%MulMat::num_rows(dequant_type) == 0 && MulMat::prepare(dequant_type, typeB, ne00, mm, Ny)) {
+                Nx%MulMat::num_rows(dequant_type) == 0 && (typeA != GGML_TYPE_BF16 || (Nx/16)*((Ny + 63)/64) >= nth) &&
+                MulMat::prepare(dequant_type, typeB, ne00, mm, Ny)) {
             constexpr int k_y_step = 64;
             const int x_step  = std::max(16, MulMat::num_rows(dequant_type));
             const int ntile_x = (Nx + x_step - 1)/x_step;
@@ -1069,7 +1076,7 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int n
 
     auto etypeA = ggml_type(typeA);
     const bool f8_q80 = is_f8_q80(typeA, typeB);
-    if (auto dequant_type = f8_q80 ? f8_q80_type(Nx, Ny) : typeA == GGML_TYPE_F8_E4M3_KS ? etypeA : MulMat::is_dequant_better(etypeA, Ny); dequant_type != etypeA) {
+    if (auto dequant_type = f8_q80 ? f8_q80_type(Nx, Ny) : typeA == GGML_TYPE_F8_E4M3_KS ? etypeA : MulMat::is_dequant_better(etypeA, Ny); dequant_type != etypeA && Nx%MulMat::num_rows(dequant_type) == 0) {
         if (MulMat::prepare(dequant_type, typeB, ne00, mm, Ny)) {
 
             constexpr int k_x_step = 64;
@@ -1609,6 +1616,10 @@ static inline bool iqk_fa_shape_supported(int Dk, int Dv) {
            (Dk == 256 && Dv == 256) ||
            (Dk == 128 && Dv == 128) ||
            (Dk ==  96 && Dv ==  96) ||
+           (Dk ==  80 && Dv ==  80) ||
+           // Disabled for now as it does not wok on AVX512 and it is a pain to juggle
+           // a different set of supported head sizes depending on platform.
+           //(Dk ==  72 && Dv ==  72) || <--- Let's disable for now as it does not wok on AVX512
            (Dk ==  64 && Dv ==  64);
 }
 
@@ -1871,6 +1882,16 @@ bool iqk_flash_attn_impl(int int_type_k,         // type of k
 
     if (Dk == 96 && Dv == 96) {
         return iqk_fa_96_96(int_type_k, int_type_v, nq1, nk1, stride_q, stride_k, stride_v, stride_m, stride_qkv,
+                q, k, v, mask, scale, softcap, qkv, sinksf, sink_stride, M, S);
+    }
+
+    if (Dk == 80 && Dv == 80) {
+        return iqk_fa_80_80(int_type_k, int_type_v, nq1, nk1, stride_q, stride_k, stride_v, stride_m, stride_qkv,
+                q, k, v, mask, scale, softcap, qkv, sinksf, sink_stride, M, S);
+    }
+
+    if (Dk == 72 && Dv == 72) {
+        return iqk_fa_72_72(int_type_k, int_type_v, nq1, nk1, stride_q, stride_k, stride_v, stride_m, stride_qkv,
                 q, k, v, mask, scale, softcap, qkv, sinksf, sink_stride, M, S);
     }
 
@@ -2688,6 +2709,8 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
     const bool select_groups = dst->op_params[2] != 0;
     auto c = select_groups ? nullptr : dst->src[4];
     auto bm = dst->src[6];
+    auto bk = dst->src[7];
+    const int bk_block_size = (int) dst->op_params[3];
     auto top_k_out = select_groups ? dst->src[5] : nullptr;
     if (k->ne[2] != 1 || k->ne[3] != 1) return false;
     int n_kv = iqk_indexer_n_kv(dst);
@@ -2715,6 +2738,17 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
     if (q->ne[2] != w->ne[1]) return false;
     if (q->type != GGML_TYPE_F32) return false;
     if (m->type != GGML_TYPE_F32 && m->type != GGML_TYPE_F16 && m->type != GGML_TYPE_I32) return false;
+    if (bk) {
+        if (c) return false;
+        if (bk->type != GGML_TYPE_I32) return false;
+        if (bk_block_size <= 0 || n_kv % bk_block_size != 0) return false;
+        if (bk->ne[1] != q->ne[2]) return false;
+    }
+
+    std::vector<uint32_t> bk_bits;
+    if (bk) {
+        bk_bits.resize((n_kv / bk_block_size + 31)/32);
+    }
 
     auto work_size = iqk_idx_topk_work_wbs_per_thread(dst, nth);
     auto work_all = (char *)work_buffer;
@@ -2961,6 +2995,20 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                         (const ggml_half *)((const char *)m->data + iq*m->nb[1]), n_kv, result);
                 continue;
             }
+            if (bk) {
+                std::fill(bk_bits.begin(), bk_bits.end(), 0u);
+                const int32_t * ids = (const int32_t *)((const char *)bk->data + iq*bk->nb[1]);
+                const int n_ids = (int) bk->ne[0];
+                const int n_bk_blocks = n_kv / bk_block_size;
+                for (int j = 0; j < n_ids; ++j) {
+                    const int b = ids[j];
+                    if (b >= 0 && b < n_bk_blocks) bk_bits[b >> 5] |= 1u << (b & 31);
+                }
+                for (int j = 0; j < n_kv; ++j) {
+                    const int b = j / bk_block_size;
+                    if ((bk_bits[b >> 5] & (1u << (b & 31))) == 0) score[j] = -INFINITY;
+                }
+            }
             for (int j = 0; j < n_kv; ++j) sorted[j] = j;
             if (c) {
                 if (m->type == GGML_TYPE_F16 && group_size > 1 && n_top_k % group_size == group_size - 1) {
@@ -3125,6 +3173,20 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
             continue;
         }
         if (ith == 0) {
+            if (bk) {
+                std::fill(bk_bits.begin(), bk_bits.end(), 0u);
+                const int32_t * ids = (const int32_t *)((const char *)bk->data + iq*bk->nb[1]);
+                const int n_ids = (int) bk->ne[0];
+                const int n_bk_blocks = n_kv / bk_block_size;
+                for (int j = 0; j < n_ids; ++j) {
+                    const int b = ids[j];
+                    if (b >= 0 && b < n_bk_blocks) bk_bits[b >> 5] |= 1u << (b & 31);
+                }
+                for (int j = 0; j < n_kv; ++j) {
+                    const int b = j / bk_block_size;
+                    if ((bk_bits[b >> 5] & (1u << (b & 31))) == 0) score[j] = -INFINITY;
+                }
+            }
             bool done = false;
             if (c) {
                 if (m->type == GGML_TYPE_F16 && group_size > 1 && n_top_k % group_size == group_size - 1) {

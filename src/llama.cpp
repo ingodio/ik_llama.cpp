@@ -1288,6 +1288,7 @@ static bool llama_mtp_tail_uses_layer_cache(const llama_model & model) {
     return model.hparams.nextn_predict_layers > 0 &&
         (model.arch == LLM_ARCH_GLM_DSA ||
          model.arch == LLM_ARCH_GLM5NEXT ||
+         model.arch == LLM_ARCH_NEMOCHONK ||
          model.arch == LLM_ARCH_QWEN35MOE ||
          model.arch == LLM_ARCH_QWEN4EXP ||
          model.arch == LLM_ARCH_STEP35);
@@ -1523,7 +1524,8 @@ static bool llama_kv_cache_init(
         model.arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0;
     const bool has_minimax_m3_indexer =
         model.arch == LLM_ARCH_MINIMAX_M3 && cparams.dsa && hparams.indexer_block_size > 0;
-    if (has_glm_dsa_indexer || has_openpangu_dsa_indexer || has_qwen4exp_indexer || has_minimax_m3_indexer) {
+    const bool has_nemochonk_indexer = model.arch == LLM_ARCH_NEMOCHONK && hparams.indexer_head_size > 0;
+    if (has_glm_dsa_indexer || has_openpangu_dsa_indexer || has_qwen4exp_indexer || has_minimax_m3_indexer || has_nemochonk_indexer) {
         cache.kr_l.resize(n_layer, nullptr);
     }
     // GLM5NEXT keeps the pooled k-pool keys in kp_l, so that the graph pools only the pools that changed.
@@ -1787,11 +1789,14 @@ static bool llama_kv_cache_init(
                 cache.s_l[i] = s_ple;
             }
 
-            if (has_qwen4exp_indexer && hparams.is_qsa(i)) {
-                const uint32_t ratio = hparams.dsv4_compress_ratios[i];
+            const bool qsa = has_qwen4exp_indexer && hparams.is_qsa(i);
+            if (qsa || (has_nemochonk_indexer && hparams.indexer_is_full[i])) {
                 ggml_tensor * idxk = ggml_new_tensor_2d(ctx, idx_type_k, hparams.indexer_head_size, cache.rows(i));
                 ggml_format_name(idxk, "cache_kr_l%d", i);
                 cache.kr_l[i] = idxk;
+            }
+            if (qsa) {
+                const uint32_t ratio = hparams.dsv4_compress_ratios[i];
 
                 // Concurrent sequences may share cells but fork inside a block, so each
                 // sequence needs its own pooled blocks. The single-sequence layout is unchanged.
@@ -4917,6 +4922,11 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
             // ple.* layout: the shared Engram table (qwen4exp: the PLE table), host-resident and read by get_rows like engram_embd
             continue;
         }
+        if (model.arch == LLM_ARCH_DEEPSEEK41 && name.find(".engram_embd.weight") != std::string::npos) {
+            // per-layer Engram tables (e.g. from the separate ngram GGUF) are created in the
+            // input/host context and are not layer tensors; do not count them in fit sizing
+            continue;
+        }
         if (model.arch == LLM_ARCH_GEMMA4 || model.arch == LLM_ARCH_RAON1_NANO) {
             if (name == "per_layer_token_embd.weight" ||
                 name == "per_layer_model_proj.weight" ||
@@ -5110,6 +5120,9 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
         const double kv_visits = loop_visits.empty() ? 1.0 : loop_visits[il];
         auto kv_size = kv_visits * model.cache_size(il, cache_type_k, cache_type_v, idx_type_k, max_ctx_size + n_reserved, mla_attn, n_seq_max, flash_attn,
                                         swa_compress, (uint32_t) n_ubatch);
+        if (model.arch == LLM_ARCH_NEMOCHONK && result[il] == 0) {
+            kv_size = 0;
+        }
         LLAMA_LOG_INFO("Layer %2d: %9.2f, %9.2f, %9.2f   %9.2f  MiB\n", il, result[il]/1024./1024., kv_size/1024./1024., (result[il] + kv_size)/1024./1024., compute[il]/1024./1024.);
         max_compute = std::max(max_compute, compute[il]);
         tot_model += result[il];
@@ -8138,9 +8151,17 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         GGML_ASSERT(ggml_backend_buffer_is_host(lctx.inp_s_seq_qnext->buffer));
         int32_t * data = (int32_t *) lctx.inp_s_seq_qnext->data;
 
-        for (int64_t j = 0; j < n_tokens; ++j) {
-            // qwen3next and openPangu use a single local recurrent state slot.
-            data[j] = 0;
+        if (lctx.inp_s_seq_qnext->ne[0] > 1) {
+            float * mask = (float *) lctx.inp_s_mask->data;
+            for (int j = 0; j < n_tokens; ++j) {
+                data[j] = batch.seq_id[j][0];
+                mask[j] = batch.pos && batch.pos[j] == 0 ? 0.0f : 1.0f;
+            }
+        } else {
+            for (int64_t j = 0; j < n_tokens; ++j) {
+                // qwen3next and openPangu use a single local recurrent state slot.
+                data[j] = 0;
+            }
         }
     }
 
@@ -8990,6 +9011,9 @@ static int llama_decode_internal(
             kv_self.n = kv_n_before;
         };
         auto halve_ubatch = [&]() -> bool {
+            if (!cparams.oom_recovery) {
+                return false;
+            }
             uint32_t min_ubatch = 1;
             if (!cparams.causal_attn) {
                 min_ubatch = std::max<uint32_t>(min_ubatch, n_tokens_all);
@@ -9938,7 +9962,7 @@ static bool get_can_shift(const struct llama_context & lctx) {
 }
 
 static int32_t llama_reserve_scheduler(llama_context & lctx) {
-    for (int attempt = 0; attempt < 4; ++attempt) {
+    for (int attempt = 0; attempt < (lctx.cparams.oom_recovery ? 4 : 1); ++attempt) {
         int n_tokens = (int) std::min(lctx.cparams.n_ctx, lctx.cparams.n_ubatch);
         if (llm_arch_is_dflash_family(lctx.model.arch)) {
             n_tokens = std::min(n_tokens, (int) lctx.model.hparams.dflash_block_size);
@@ -9959,6 +9983,9 @@ static int32_t llama_reserve_scheduler(llama_context & lctx) {
         lctx.reset_scheduler();
         if (ggml_backend_sched_reserve(lctx.sched, gf)) {
             return 0;
+        }
+        if (!lctx.cparams.oom_recovery) {
+            break;
         }
         LLAMA_LOG_WARN("%s: failed to allocate compute buffers with n_ubatch=%d, halving\n",
                 __func__, (int) lctx.cparams.n_ubatch);
@@ -10056,187 +10083,6 @@ static int32_t llama_kv_cache_update_internal(struct llama_context & lctx) {
     return 0;
 }
 
-static void llama_lora_adapter_init_internal(struct llama_model * model, const char * path_lora, struct llama_lora_adapter & adapter) {
-    LLAMA_LOG_INFO("%s: loading lora adapter from '%s' ...\n", __func__, path_lora);
-
-    ggml_context * ctx = nullptr;
-    struct gguf_init_params meta_gguf_params = {
-        /* .no_alloc = */ true,
-        /* .ctx      = */ &ctx,
-    };
-    struct gguf_context * ctx_gguf = gguf_init_from_file(path_lora, meta_gguf_params);
-    if (!ctx_gguf) {
-        throw std::runtime_error("failed to load lora adapter file from " + std::string(path_lora));
-    }
-
-    // check metadata
-    {
-        auto get_kv_str = [&](const std::string & key) -> std::string {
-            int id = gguf_find_key(ctx_gguf, key.c_str());
-            return id < 0 ? "" : std::string(gguf_get_val_str(ctx_gguf, id));
-        };
-        auto get_kv_f32 = [&](const std::string & key) -> float {
-            int id = gguf_find_key(ctx_gguf, key.c_str());
-            return id < 0 ? 0.0f : gguf_get_val_f32(ctx_gguf, id);
-        };
-        LLM_KV llm_kv = LLM_KV(LLM_ARCH_UNKNOWN);
-
-        auto general_type = get_kv_str(llm_kv(LLM_KV_GENERAL_TYPE));
-        if (general_type != "adapter") {
-            gguf_free(ctx_gguf);
-            throw std::runtime_error("expect general.type to be 'adapter', but got: " + general_type);
-        }
-
-        auto general_arch_str = get_kv_str(llm_kv(LLM_KV_GENERAL_ARCHITECTURE));
-        auto general_arch = llm_arch_from_string(general_arch_str);
-        if (general_arch != model->arch) {
-            gguf_free(ctx_gguf);
-            throw std::runtime_error("model arch and LoRA arch mismatch");
-        }
-
-        auto adapter_type = get_kv_str(llm_kv(LLM_KV_ADAPTER_TYPE));
-        if (adapter_type != "lora") {
-            gguf_free(ctx_gguf);
-            throw std::runtime_error("expect adapter.type to be 'lora', but got: " + adapter_type);
-        }
-
-        adapter.alpha = get_kv_f32(llm_kv(LLM_KV_ADAPTER_LORA_ALPHA));
-    }
-
-    int n_tensors = gguf_get_n_tensors(ctx_gguf);
-
-    // contexts for each buffer type
-    std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_map;
-    auto get_ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
-        auto it = ctx_map.find(buft);
-        if (it == ctx_map.end()) {
-            // add a new context
-            struct ggml_init_params params = {
-                /*.mem_size   =*/ n_tensors*ggml_tensor_overhead(),
-                /*.mem_buffer =*/ NULL,
-                /*.no_alloc   =*/ true,
-            };
-            ggml_context * buft_ctx = ggml_init(params);
-            ctx_map[buft] = buft_ctx;
-            return buft_ctx;
-        };
-        return it->second;
-    };
-
-    // bundle lora_a and lora_b into pairs
-    std::map<std::string, llama_lora_weight> ab_map;
-    auto str_endswith = [](const std::string & str, const std::string & suffix) {
-        return str.size() >= suffix.size() && str.compare(str.size()-suffix.size(), suffix.size(), suffix) == 0;
-    };
-    for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
-        std::string name(cur->name);
-        if (str_endswith(name, ".lora_a")) {
-            replace_all(name, ".lora_a", "");
-            if (ab_map.find(name) == ab_map.end()) {
-                ab_map[name] = llama_lora_weight(cur, nullptr);
-            } else {
-                ab_map[name].a = cur;
-            }
-        } else if (str_endswith(name, ".lora_b")) {
-            replace_all(name, ".lora_b", "");
-            if (ab_map.find(name) == ab_map.end()) {
-                ab_map[name] = llama_lora_weight(nullptr, cur);
-            } else {
-                ab_map[name].b = cur;
-            }
-        } else {
-            gguf_free(ctx_gguf);
-            ggml_free(ctx);
-            throw std::runtime_error("LoRA tensor '" + name + "' has unexpected suffix");
-        }
-    }
-
-    // add tensors
-    for (auto & it : ab_map) {
-        const std::string & name = it.first;
-        llama_lora_weight & w = it.second;
-
-        if (!w.a || !w.b) {
-            gguf_free(ctx_gguf);
-            ggml_free(ctx);
-            throw std::runtime_error("LoRA tensor pair for '" + name + "' is missing one component");
-        }
-
-        // device buft and device ctx
-        auto * model_tensor = llama_get_model_tensor(model, name.c_str());
-        if (!model_tensor) {
-            gguf_free(ctx_gguf);
-            ggml_free(ctx);
-            throw std::runtime_error("LoRA tensor '" + name + "' does not exist in base model");
-        }
-        struct ggml_context * dev_ctx = get_ctx_for_buft(ggml_backend_buffer_get_type(
-                model_tensor->buffer ? model_tensor->buffer : model_tensor->view_src->buffer));
-        // validate tensor shape
-        if (model_tensor->ne[0] != w.a->ne[0] || model_tensor->ne[1] != w.b->ne[1] ||
-            model_tensor->ne[2] > w.a->ne[2] || model_tensor->ne[2] > w.b->ne[2]) {
-            gguf_free(ctx_gguf);
-            ggml_free(ctx);
-            throw std::runtime_error("tensor '" + name + "' has incorrect shape");
-        }
-        if (w.a->ne[1] != w.b->ne[0]) {
-            gguf_free(ctx_gguf);
-            ggml_free(ctx);
-            throw std::runtime_error("lora_a tensor is not transposed (hint: adapter from \"finetune\" example is no longer supported)");
-        }
-        // save tensor to adapter
-        struct ggml_tensor * tensor_a = ggml_dup_tensor(dev_ctx, w.a);
-        struct ggml_tensor * tensor_b = ggml_dup_tensor(dev_ctx, w.b);
-        ggml_set_name(tensor_a, w.a->name);
-        ggml_set_name(tensor_b, w.b->name);
-        adapter.ab_map[name] = llama_lora_weight(tensor_a, tensor_b);
-    }
-
-    // allocate tensors / buffers and zero
-    {
-        adapter.ctxs.reserve(ctx_map.size());
-        adapter.bufs.reserve(ctx_map.size());
-        for (auto it : ctx_map) {
-            ggml_backend_buffer_type_t buft = it.first;
-            ggml_context * ctx_dev = it.second;
-            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx_dev, buft);
-            if (!buf) {
-                gguf_free(ctx_gguf);
-                ggml_free(ctx);
-                throw std::runtime_error("failed to allocate buffer for lora adapter\n");
-            }
-            LLAMA_LOG_INFO("%s: %10s LoRA buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
-            adapter.ctxs.push_back(ctx_dev);
-            adapter.bufs.push_back(buf);
-        }
-    }
-
-    // set tensor data
-    {
-        llama_file gguf_file(path_lora, "rb");
-        std::vector<uint8_t> read_buf;
-        auto set_tensor = [&](struct ggml_tensor * orig, struct ggml_tensor * dev) {
-            size_t offs = gguf_get_data_offset(ctx_gguf) + gguf_get_tensor_offset(ctx_gguf, gguf_find_tensor(ctx_gguf, orig->name));
-            size_t size = ggml_nbytes(orig);
-            read_buf.resize(size);
-            gguf_file.seek(offs, SEEK_SET);
-            gguf_file.read_raw(read_buf.data(), size);
-            ggml_backend_tensor_set(dev, read_buf.data(), 0, size);
-        };
-        for (auto & it : adapter.ab_map) {
-            auto orig = ab_map[it.first];
-            auto dev  = it.second;
-            set_tensor(orig.a, dev.a);
-            set_tensor(orig.b, dev.b);
-        }
-    }
-
-    LLAMA_LOG_INFO("%s: loaded %ld tensors from lora file\n", __func__, adapter.ab_map.size()*2);
-
-    // free ctx for reading gguf
-    gguf_free(ctx_gguf);
-    ggml_free(ctx);
-}
-
 int32_t llama_lora_adapter_set(
             struct llama_context * ctx,
             struct llama_lora_adapter * adapter,
@@ -10264,10 +10110,6 @@ void llama_lora_adapter_clear(struct llama_context * ctx) {
     ctx->lora_adapters.clear();
     ctx->prev.reset();
     ctx->prev_mtp.reset();
-}
-
-void llama_lora_adapter_free(struct llama_lora_adapter * adapter) {
-    delete adapter;
 }
 
 //
@@ -10754,6 +10596,13 @@ static void llama_repack_up_gate_exps(llama_context & lctx) {
     }
 }
 
+static void llama_set_op_offload(llama_context & lctx, int op, bool on_or_off) {
+    if (op < 0 || op >= int(GGML_OP_COUNT) || op == GGML_OP_MUL_MAT_ID) {
+        lctx.offload_mul_mat_id = on_or_off;
+    }
+    ggml_backend_sched_set_op_offload(lctx.sched, ggml_op(op), on_or_off);
+}
+
 struct llama_context * llama_init_from_model(
                  struct llama_model * model,
         struct llama_context_params   params) {
@@ -10771,6 +10620,12 @@ struct llama_context * llama_init_from_model(
 
     if (!model) {
         LLAMA_LOG_ERROR("%s: model cannot be NULL\n", __func__);
+        return nullptr;
+    }
+
+    if (model->arch == LLM_ARCH_NEMOCHONK && params.mtp_op_type == MTP_OP_NONE &&
+            llama_model_mtp_package(model) == LLAMA_MTP_PACKAGE_COMPANION) {
+        LLAMA_LOG_ERROR("%s: the model holds only the MTP layer, load the trunk and pass this file with -md\n", __func__);
         return nullptr;
     }
 
@@ -11000,6 +10855,9 @@ struct llama_context * llama_init_from_model(
     cparams.min_experts      = params.min_experts;
     cparams.thresh_experts   = params.thresh_experts;
     cparams.cuda_params      = params.cuda_params;
+#ifdef GGML_USE_CUDA
+    cparams.oom_recovery     = ggml_backend_cuda_oom_recovery_enabled(params.cuda_params);
+#endif
     cparams.mtp              = params.mtp;
     cparams.moe_cache_size   = params.moe_cache_size;
     cparams.moe_cache_policy = params.moe_cache_policy;
@@ -11131,6 +10989,7 @@ struct llama_context * llama_init_from_model(
         model->arch != LLM_ARCH_QWEN35MOE && model->arch != LLM_ARCH_GEMMA4 &&
         model->arch != LLM_ARCH_GEMMA4_MTP && model->arch != LLM_ARCH_GLM_DSA &&
         model->arch != LLM_ARCH_GLM5NEXT &&
+        model->arch != LLM_ARCH_NEMOCHONK &&
         !llm_arch_is_dsv4(model->arch) &&
         model->arch != LLM_ARCH_STEP35 &&
         model->arch != LLM_ARCH_GEMMA4_ASSISTANT &&
@@ -11624,6 +11483,25 @@ struct llama_context * llama_init_from_model(
                 }
             }
 
+            if (model->arch == LLM_ARCH_NEMOCHONK && cparams.mtp_op_type == MTP_OP_NONE &&
+                    cparams.n_seq_max > 1 && n_tokens > 1) {
+                const int n_seqs = std::min(n_tokens, (int) cparams.n_seq_max);
+                llama_batch batch = llama_batch_init(n_seqs, 0, 1);
+                batch.n_tokens = n_seqs;
+                for (int i = 0; i < n_seqs; ++i) {
+                    batch.pos[i] = n_past;
+                    batch.n_seq_id[i] = 1;
+                    batch.seq_id[i][0] = i;
+                }
+                gf = llm_build_context::llama_build_graph(*ctx, batch, true, cparams.worst_graph_tokens);
+                llama_batch_free(batch);
+                if (!gf || !ggml_backend_sched_reserve(ctx->sched, gf)) {
+                    LLAMA_LOG_ERROR("%s: failed to reserve the NemoChonk multi-sequence graph\n", __func__);
+                    llama_free(ctx);
+                    return nullptr;
+                }
+            }
+
             for (size_t i = 0; i < ctx->backends.size(); i++) {
                 ggml_backend_t backend = ctx->backends[i];
                 ggml_backend_buffer_type_t buft = backend_buft[i];
@@ -11651,7 +11529,7 @@ struct llama_context * llama_init_from_model(
                 LLAMA_LOG_INFO("XXXXXXXXXXXXXXXXXXXXX Setting offload policy for op %s to %s\n",
                         ggml_op_name(ggml_op(op)), on_off ? "ON" : "OFF");
             }
-            ggml_backend_sched_set_op_offload(ctx->sched, ggml_op(op), on_off);
+            llama_set_op_offload(*ctx, op, on_off);
         }
     }
 
@@ -11929,6 +11807,7 @@ const struct llama_vocab* llama_get_model_vocab(const struct llama_model* model)
 enum llama_rope_type llama_rope_type(const struct llama_model * model) {
     switch (model->arch) {
         // these models do not use RoPE
+        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_GPT2:
         case LLM_ARCH_GPTJ:
         case LLM_ARCH_MPT:
@@ -12206,17 +12085,6 @@ bool llama_model_has_decoder(const struct llama_model * model) {
 
 llama_token llama_model_decoder_start_token(const struct llama_model * model) {
     return model->hparams.dec_start_token_id;
-}
-
-struct llama_lora_adapter * llama_lora_adapter_init(struct llama_model * model, const char * path_lora) {
-    try {
-        struct llama_lora_adapter * adapter = new llama_lora_adapter(model);
-        llama_lora_adapter_init_internal(model, path_lora, *adapter);
-        return adapter;
-    } catch (const std::exception & err) {
-        LLAMA_LOG_ERROR("%s: failed to apply lora adapter: %s\n", __func__, err.what());
-        return nullptr;
-    }
 }
 
 static bool llama_control_vector_init(struct llama_control_vector & cvec, const llama_model & model) {
@@ -16635,7 +16503,7 @@ void llama_sample_softmax(struct llama_context * ctx, llama_token_data_array * c
 }
 
 void llama_sample_dist(struct llama_context * ctx, llama_token_data_array * candidates) {
-    llama_sample_softmax_impl(ctx ? &ctx->sampling : nullptr, candidates,  /* normalize */ true);
+    llama_sample_softmax_impl(ctx ? &ctx->sampling : nullptr, candidates,  /* normalize */ true, /* sort */ false);
 
 }
 void llama_sample_top_k(struct llama_context * ctx, llama_token_data_array * candidates, int32_t k, size_t min_keep) {
@@ -16980,7 +16848,7 @@ void llama_set_offload_policy(struct llama_context * lctx, int op, bool on_or_of
     if (!lctx || !lctx->sched) return;
     const char * op_name = op < 0 || op >= int(GGML_OP_COUNT) ? "all ops" : ggml_op_name(ggml_op(op));
     LLAMA_LOG_INFO("XXXXXXXXXXXXXXXXXXXXXXXXXXXX offload(%s) = %d\n", op_name, on_or_off);
-    ggml_backend_sched_set_op_offload(lctx->sched, ggml_op(op), on_or_off);
+    llama_set_op_offload(*lctx, op, on_or_off);
 }
 
 void llama_set_draft_input_hidden_state(struct llama_context * ctx, const float * hidden_state) {

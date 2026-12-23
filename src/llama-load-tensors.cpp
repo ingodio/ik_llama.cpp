@@ -36,6 +36,7 @@ struct create_tensors_helper : public create_tensors_helper_interface {
     void unmerge_qkv(const LLM_TN & tn, int i, int bias);
 
     bool merge_qkv(const LLM_TN & tn, int i, int bias, bool ignore_attn_scale = false);
+    bool merge_qkv_simple(ggml_context * ctx, const LLM_TN & tn, int i, int n_embd, int nq, int nk, int nv, int flags);
 
     bool merge_up_gate_exps(const LLM_TN & tn, int i, int bias);
 
@@ -197,6 +198,7 @@ struct create_tensors_helper : public create_tensors_helper_interface {
     bool create_bailingmoe2_tensors(const LLM_TN & tn);
     bool create_bailingmoe3_tensors(const LLM_TN & tn);
     bool create_glm5next_tensors(const LLM_TN & tn);
+    bool create_nemochonk_tensors(const LLM_TN & tn);
     bool create_raon1_tensors(const LLM_TN & tn);
     bool create_raon1nano_tensors(const LLM_TN & tn);
     bool create_xing4_tensors(const LLM_TN & tn);
@@ -5629,6 +5631,106 @@ bool create_tensors_helper::create_bailingmoe3_tensors(const LLM_TN & tn) {
 }
 
 // glm5next: KDA + absorbed MLA trunk wrapped in mHC; DSA k-pool indexer on the MLA layers
+bool create_tensors_helper::create_nemochonk_tensors(const LLM_TN & tn) {
+    LOADING_PRELUDE
+
+    const int stream = hparams.dsv4_hc_mult;
+    const auto gdp = hparams.gdp_dims();
+    const int value = hparams.ssm_d_inner;
+    const int house = hparams.nemochonk_gdp_householder_count;
+    const int conv = hparams.ssm_d_conv;
+    const int latent = hparams.moe_latent_size;
+    const int indexer_width = hparams.indexer_n_head * hparams.indexer_head_size;
+    const bool mtp_only = hparams.nextn_predict_layers > 0 && ml.get_tensor_meta("blk.0.attn_norm.weight") == nullptr;
+    const int trunk_flags = mtp_only ? llama_model_loader::TENSOR_NOT_REQUIRED : 0;
+
+    model.tok_embd = create_tensor(ctx_input, tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab});
+    model.output_norm = create_tensor(ctx_output, tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, trunk_flags);
+    model.output = create_tensor(ctx_output, tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab});
+    model.hc_head_read = create_tensor(ctx_output, tn(LLM_TENSOR_HC_HEAD_READ, "weight"), {stream}, trunk_flags);
+
+    for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+        const int i = (int) il;
+        const bool nextn = il >= hparams.n_layer - hparams.nextn_predict_layers;
+        if (mtp_only && !nextn) {
+            continue;
+        }
+        const int flags = nextn && !model.mtp ? llama_model_loader::TENSOR_SKIP | llama_model_loader::TENSOR_NOT_REQUIRED : 0;
+        const int dense_width = hparams.n_ff(il);
+        const int expert_width = hparams.n_ff_exp_arr[il];
+        ggml_context * ctx = ctx_for_layer_split(i);
+        auto & layer = model.layers[il];
+
+        layer.attn_norm = create_tensor(ctx, tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, flags);
+        if (hparams.is_recurrent(il)) {
+            use_mmap_buffer &= !merge_qkv_simple(ctx, tn, il, n_embd, gdp.q_width, gdp.k_width, gdp.v_width, flags);
+            layer.ssm_out = create_tensor(ctx, tn(LLM_TENSOR_ATTN_OUT, "weight", i), {value, n_embd}, flags);
+            layer.wqkv_gate = create_tensor(ctx, tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, value}, flags);
+            layer.ssm_conv1d = create_tensor(ctx, tn(LLM_TENSOR_SSM_CONV1D, "weight", i), {conv, gdp.conv_feature_width}, flags);
+            layer.ssm_beta = create_tensor(ctx, tn(LLM_TENSOR_SSM_BETA, "weight", i), {n_embd, hparams.ssm_n_group * house}, flags);
+            layer.ssm_a = create_tensor(ctx, tn(LLM_TENSOR_SSM_A, "weight", i), {hparams.ssm_n_group}, flags);
+            layer.ssm_dt = create_tensor(ctx, tn(LLM_TENSOR_SSM_DT, "bias", i), {hparams.ssm_n_group}, flags);
+            layer.ssm_norm = create_tensor(ctx, tn(LLM_TENSOR_SSM_NORM, "weight", i), {value}, flags);
+            layer.ssm_alpha = create_tensor(ctx, tn(LLM_TENSOR_SSM_ALPHA, "weight", i), {n_embd, hparams.ssm_n_group}, flags);
+        } else {
+            layer.wq = create_tensor(ctx, tn(LLM_TENSOR_ATTN_Q, "weight", i), {n_embd, hparams.n_head(il) * hparams.n_embd_head_k_full}, flags);
+            layer.wk = create_tensor(ctx, tn(LLM_TENSOR_ATTN_K, "weight", i), {n_embd, hparams.n_embd_k_gqa(il)}, flags);
+            layer.wv = create_tensor(ctx, tn(LLM_TENSOR_ATTN_V, "weight", i), {n_embd, hparams.n_embd_v_gqa(il)}, flags);
+            //use_mmap_buffer &= !merge_qkv_simple(ctx, tn, il, n_embd, hparams.n_head(il) * hparams.n_embd_head_k_full, hparams.n_embd_k_gqa(il), hparams.n_embd_v_gqa(il), flags);
+            layer.wo = create_tensor(ctx, tn(LLM_TENSOR_ATTN_OUT, "weight", i), {hparams.n_head(il) * hparams.n_embd_head_v_full, n_embd}, flags);
+            layer.indexer_q_norm = create_tensor(ctx, tn(LLM_TENSOR_INDEXER_Q_NORM, "weight", i), {n_embd}, flags);
+            layer.indexer_q_norm_b = create_tensor(ctx, tn(LLM_TENSOR_INDEXER_Q_NORM, "bias", i), {n_embd}, flags);
+            layer.indexer_k_norm = create_tensor(ctx, tn(LLM_TENSOR_INDEXER_K_NORM, "weight", i), {hparams.indexer_head_size}, flags);
+            layer.indexer_k_norm_b = create_tensor(ctx, tn(LLM_TENSOR_INDEXER_K_NORM, "bias", i), {hparams.indexer_head_size}, flags);
+            layer.indexer_q_proj = create_tensor(ctx, tn(LLM_TENSOR_INDEXER_ATTN_Q_B, "weight", i), {n_embd, indexer_width}, flags);
+            layer.indexer_k_proj = create_tensor(ctx, tn(LLM_TENSOR_INDEXER_ATTN_K, "weight", i), {n_embd, hparams.indexer_head_size}, flags);
+            layer.indexer_proj = create_tensor(ctx, tn(LLM_TENSOR_INDEXER_PROJ, "weight", i), {n_embd, hparams.indexer_n_head}, flags);
+        }
+
+        if (!nextn) {
+            layer.hc_attn_read = create_tensor(ctx, tn(LLM_TENSOR_HC_ATTN_READ, "weight", i), {stream});
+            layer.hc_attn_mix = create_tensor(ctx, tn(LLM_TENSOR_HC_ATTN_MIX, "weight", i), {stream, stream});
+            layer.hc_attn_write = create_tensor(ctx, tn(LLM_TENSOR_HC_ATTN_WRITE, "weight", i), {stream});
+        }
+        if (dense_width || expert_width) {
+            layer.ffn_norm = create_tensor(ctx, tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, flags);
+            if (!nextn) {
+                layer.hc_ffn_read = create_tensor(ctx, tn(LLM_TENSOR_HC_FFN_READ, "weight", i), {stream});
+                layer.hc_ffn_mix = create_tensor(ctx, tn(LLM_TENSOR_HC_FFN_MIX, "weight", i), {stream, stream});
+                layer.hc_ffn_write = create_tensor(ctx, tn(LLM_TENSOR_HC_FFN_WRITE, "weight", i), {stream});
+            }
+        }
+        if (dense_width) {
+            layer.ffn_up = create_tensor(ctx, tn(LLM_TENSOR_FFN_UP, "weight", i), {n_embd, dense_width}, flags);
+            layer.ffn_down = create_tensor(ctx, tn(LLM_TENSOR_FFN_DOWN, "weight", i), {dense_width, n_embd}, flags);
+        } else if (expert_width) {
+            const int shared_width = expert_width * hparams.n_expert_shared;
+            layer.ffn_gate_inp = create_tensor(ctx, tn(LLM_TENSOR_FFN_GATE_INP, "weight", i), {n_embd, n_expert}, flags);
+            layer.ffn_exp_probs_b = create_tensor(ctx, tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias", i), {n_expert}, flags);
+            layer.ffn_up_exps = create_tensor(ctx, tn(LLM_TENSOR_FFN_UP_EXPS, "weight", i), {latent, expert_width, n_expert}, flags);
+            layer.ffn_down_exps = create_tensor(ctx, tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {expert_width, latent, n_expert}, flags);
+            if (shared_width) {
+                layer.ffn_up_shexp = create_tensor(ctx, tn(LLM_TENSOR_FFN_UP_SHEXP, "weight", i), {n_embd, shared_width}, flags);
+                layer.ffn_down_shexp = create_tensor(ctx, tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {shared_width, n_embd}, flags);
+            }
+            layer.ffn_latent_up = create_tensor(ctx, tn(LLM_TENSOR_FFN_LATENT_UP, "weight", i), {latent, n_embd}, flags);
+            layer.ffn_latent_down = create_tensor(ctx, tn(LLM_TENSOR_FFN_LATENT_DOWN, "weight", i), {n_embd, latent}, flags);
+            layer.ffn_routed_norm = create_tensor(ctx, tn(LLM_TENSOR_FFN_ROUTED_NORM, "weight", i), {latent}, flags);
+            layer.ffn_pre_exp_norm = create_tensor(ctx, tn(LLM_TENSOR_FFN_PRE_EXP_NORM, "weight", i), {n_embd}, flags);
+            if (!nextn) {
+                layer.hc_moe_read = create_tensor(ctx, tn(LLM_TENSOR_HC_MOE_READ, "weight", i), {stream});
+            }
+        }
+        if (nextn) {
+            layer.nextn.eh_proj = create_tensor(ctx, tn(LLM_TENSOR_NEXTN_EH_PROJ, "weight", i), {2 * n_embd, n_embd}, flags);
+            layer.nextn.enorm = create_tensor(ctx, tn(LLM_TENSOR_NEXTN_ENORM, "weight", i), {n_embd}, flags);
+            layer.nextn.hnorm = create_tensor(ctx, tn(LLM_TENSOR_NEXTN_HNORM, "weight", i), {n_embd}, flags);
+            layer.nextn.shared_head_norm = create_tensor(ctx, tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", i), {n_embd}, flags);
+        }
+    }
+    return use_mmap_buffer;
+}
+
 bool create_tensors_helper::create_glm5next_tensors(const LLM_TN & tn) {
     LOADING_PRELUDE
 
@@ -6642,6 +6744,34 @@ bool create_tensors_helper::create_std_ffn_exps_from_meta(const LLM_TN & tn, int
     return merged;
 }
 
+bool create_tensors_helper::merge_qkv_simple(ggml_context * ctx, const LLM_TN & tn, int i, int n_embd, int nq, int nk, int nv, int flags) {
+    auto & layer = model.layers[i];
+    if (flags == 0 && ml.merge_qkv) {
+        auto wq_name = tn(LLM_TENSOR_ATTN_Q, "weight", i);
+        auto wk_name = tn(LLM_TENSOR_ATTN_K, "weight", i);
+        auto wv_name = tn(LLM_TENSOR_ATTN_V, "weight", i);
+        auto wq = ml.get_tensor_meta(wq_name.c_str());
+        auto wk = ml.get_tensor_meta(wk_name.c_str());
+        auto wv = ml.get_tensor_meta(wv_name.c_str());
+        if (wq && wk && wv && wq->type == wk->type && wq->type == wv->type &&
+            wq->ne[0] == wk->ne[0] && wq->ne[0] == wv->ne[0] &&
+            wq->ne[2] == wk->ne[2] && wq->ne[2] == wv->ne[2] &&
+            wq->ne[3] == wk->ne[3] && wq->ne[3] == wv->ne[3]) {
+            layer.wqkv = ggml_new_tensor_4d(ctx, wq->type, wq->ne[0], wq->ne[1] + wk->ne[1] + wv->ne[1], wq->ne[2], wq->ne[3]);
+            snprintf(layer.wqkv->name, GGML_MAX_NAME, "blk.%d.attn_qkv.weight", i);
+            layer.wq = ml.create_tensor_as_view(ctx, layer.wqkv, wq_name.c_str(), { wq->ne[0], wq->ne[1], wq->ne[2], wq->ne[3] }, 0);
+            layer.wk = ml.create_tensor_as_view(ctx, layer.wqkv, wk_name.c_str(), { wk->ne[0], wk->ne[1], wk->ne[2], wk->ne[3] }, wq->ne[1]*wq->nb[1]);
+            layer.wv = ml.create_tensor_as_view(ctx, layer.wqkv, wv_name.c_str(), { wv->ne[0], wv->ne[1], wv->ne[2], wv->ne[3] }, wq->ne[1]*wq->nb[1] + wk->ne[1]*wk->nb[1] );
+            LLAMA_LOG_INFO("Merged q/k/v into %s\n", layer.wqkv->name);
+            return true;
+        }
+    }
+    layer.wq = create_tensor(ctx, tn(LLM_TENSOR_ATTN_Q, "weight", i), {n_embd, nq}, flags);
+    layer.wk = create_tensor(ctx, tn(LLM_TENSOR_ATTN_K, "weight", i), {n_embd, nk}, flags);
+    layer.wv = create_tensor(ctx, tn(LLM_TENSOR_ATTN_V, "weight", i), {n_embd, nv}, flags);
+    return false;
+}
+
 bool create_tensors_helper::merge_qkv(const LLM_TN & tn, int i, int bias, bool ignore_attn_scale) {
     auto& hparams = model.hparams;
     const int64_t n_head        = hparams.n_head(i);
@@ -7499,6 +7629,8 @@ bool create_tensors_helper::create_tensors() {
             use_mmap_buffer = create_bailingmoe3_tensors(tn); break;
         case LLM_ARCH_GLM5NEXT:
             use_mmap_buffer = create_glm5next_tensors(tn); break;
+        case LLM_ARCH_NEMOCHONK:
+            use_mmap_buffer = create_nemochonk_tensors(tn); break;
         case LLM_ARCH_RAON1:
             use_mmap_buffer = create_raon1_tensors(tn); break;
         case LLM_ARCH_RAON1_NANO:

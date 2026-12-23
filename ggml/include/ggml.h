@@ -761,6 +761,7 @@ extern "C" {
         GGML_OP_INKLING2_MIX,
         GGML_OP_INKLING2_CONV,
         GGML_OP_ADD_EXACT_COLS,
+        GGML_OP_DELTA_PRODUCT,
 
         GGML_OP_COUNT,
     };
@@ -2853,6 +2854,16 @@ extern "C" {
             struct ggml_tensor  * state,
             struct ggml_tensor  * saved_steps);
 
+    GGML_API struct ggml_tensor * ggml_delta_product(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * saved_steps);
+
     GGML_API struct ggml_tensor * ggml_indexer_topk(
             struct ggml_context * ctx,
             struct ggml_tensor  * k,
@@ -2865,6 +2876,13 @@ extern "C" {
             int                   group_size,
             bool                  select_groups,
             struct ggml_tensor  * top_k_out);
+
+    // Restrict a cell-level indexer_topk to the blocks listed in blk_ids
+    // [n_top_blocks, n_tokens] (I32). block_size is the number of cells per block.
+    GGML_API void ggml_indexer_topk_set_block_keep(
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * blk_ids,
+            int                   block_size);
 
     // Sinkhorn normalization of a flat [S*S, T] batch of S x S matrices into
     // doubly-stochastic form: softmax over columns, then column normalization,
